@@ -4,6 +4,16 @@ public enum Quantization {
 
     public static let groupSize: Int = 64
 
+    /// OpenAI GPT-OSS MXFP4 uses E2M1 values in groups of 32. Two values are
+    /// packed per byte, low nibble first, with one unsigned exponent per group.
+    public static let mxfp4GroupSize: Int = 32
+    public static let mxfp4MetalScaleOffset: Int = 14
+
+    private static let mxfp4E2M1: [Float] = [
+        0, 0.5, 1, 1.5, 2, 3, 4, 6,
+        -0.0, -0.5, -1, -1.5, -2, -3, -4, -6,
+    ]
+
     // MARK: - BF16 helpers
     //
     // BF16 = top 16 bits of FP32 (8-bit exponent, 7-bit mantissa). Stored on
@@ -25,6 +35,46 @@ public enum Quantization {
     @inline(__always)
     public static func bf16ToFloat(_ bits: UInt16) -> Float {
         Float(bitPattern: UInt32(bits) << 16)
+    }
+
+    // MARK: - MXFP4 E2M1
+
+    /// Decode one checkpoint-format MXFP4 group. The exponent byte uses the
+    /// standard UE8 bias of 127.
+    public static func dequantizeMXFP4Block(
+        _ packed: [UInt8],
+        scaleExponent: UInt8
+    ) -> [Float] {
+        precondition(packed.count == mxfp4GroupSize / 2)
+        return decodeMXFP4Block(packed, exponent: Int(scaleExponent) - 127)
+    }
+
+    /// Decode one group from OpenAI's preconverted Metal `model.bin`. Its
+    /// writer adds 14 to each exponent so the Metal nibble expansion can use
+    /// native half values without an extra multiply.
+    public static func dequantizeMXFP4MetalBlock(
+        _ packed: [UInt8],
+        storedScaleExponent: UInt8
+    ) -> [Float] {
+        precondition(packed.count == mxfp4GroupSize / 2)
+        return decodeMXFP4Block(
+            packed,
+            exponent: Int(storedScaleExponent) - 127 - mxfp4MetalScaleOffset
+        )
+    }
+
+    private static func decodeMXFP4Block(
+        _ packed: [UInt8],
+        exponent: Int
+    ) -> [Float] {
+        var output = [Float](repeating: 0, count: mxfp4GroupSize)
+        let scale = scalbnf(1, Int32(exponent))
+        for index in 0..<mxfp4GroupSize {
+            let byte = packed[index / 2]
+            let nibble = index.isMultiple(of: 2) ? byte & 0x0F : byte >> 4
+            output[index] = mxfp4E2M1[Int(nibble)] * scale
+        }
+        return output
     }
 
     // MARK: - INT4 affine

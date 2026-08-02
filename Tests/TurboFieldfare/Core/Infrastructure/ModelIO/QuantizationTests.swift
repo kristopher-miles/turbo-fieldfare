@@ -5,6 +5,30 @@ import TurboFieldfareValidationSupport
 
 @Suite struct QuantizationTests {
 
+    @Test func mxfp4MatchesOfficialE2M1TableAndNibbleOrder() {
+        let oneCycle: [UInt8] = [0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE]
+        let packed = oneCycle + oneCycle
+        let decoded = Quantization.dequantizeMXFP4Block(packed, scaleExponent: 127)
+        let expected: [Float] = [
+            0, 0.5, 1, 1.5, 2, 3, 4, 6,
+            -0.0, -0.5, -1, -1.5, -2, -3, -4, -6,
+        ]
+        #expect(Array(decoded.prefix(16)) == expected)
+        #expect(Array(decoded.suffix(16)) == expected)
+    }
+
+    @Test func metalMXFP4ScaleOffsetPreservesCheckpointValues() {
+        let packed = [UInt8](repeating: 0x62, count: 16) // [1, 4] pairs
+        let checkpoint = Quantization.dequantizeMXFP4Block(packed, scaleExponent: 125)
+        let metal = Quantization.dequantizeMXFP4MetalBlock(
+            packed,
+            storedScaleExponent: 125 + UInt8(Quantization.mxfp4MetalScaleOffset)
+        )
+        #expect(checkpoint == metal)
+        #expect(checkpoint[0] == 0.25)
+        #expect(checkpoint[1] == 1.0)
+    }
+
     @Test func roundTripIsBoundedByAffineInt4Step() {
         var rng = SeedTree(0x51A7_1001).key("int4-affine-round-trip")
         var row = [Float](repeating: 0, count: 256)

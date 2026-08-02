@@ -96,6 +96,39 @@ itself the low-memory solution. The fork will reuse TurboFieldfare's bounded
 **Decision:** use OpenAI's official Metal object, not a community MLX/GGUF
 requantization, unless numerical or range-layout validation later fails.
 
+### G120-002 — MXFP4 decode and storage arithmetic
+
+**Status:** pass.
+
+Added a Swift E2M1 decoder for both the released checkpoint scale encoding and
+OpenAI's Metal-file encoding. The Metal converter adds 14 to each stored scale;
+the decoder removes that offset and produces the same values as the checkpoint
+path. Tests cover all 16 E2M1 values, low/high nibble order, exponent scaling,
+the exact expert layout, four-slot cache size, and the 18/18 alternating
+attention mask.
+
+The selected macOS 26.5 SDK is built with Swift 6.3.2 while `swiftc` is 6.3.3.
+For this dependency-free check, the installed macOS 15.4 SDK is compatible:
+
+```text
+swiftc -O \
+  -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk \
+  -target arm64-apple-macosx15.0 \
+  -module-cache-path /tmp/gptoss-swift-module-cache \
+  Sources/TurboFieldfare/Infrastructure/ModelIO/Quantization.swift \
+  Sources/TurboFieldfare/Infrastructure/ModelIO/GPTOSS120BLayout.swift \
+  Scripts/gptoss-stage2-probe.swift \
+  -o /tmp/gptoss-stage2-probe
+```
+
+Probe output:
+
+```text
+MXFP4 decode: PASS
+Expert bytes: 13236480
+Four-slot cache bytes: 1906053120
+```
+
 ## Next gate
 
 1. Validate an MXFP4 E2M1 decoder against the official value table.
