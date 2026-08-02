@@ -210,6 +210,30 @@ not a second full model.
 **Decision:** proceed to the streamed Metal decode backend using the official
 65.24 GB object as the sole full model artifact.
 
+### G120-005 — Package/Metal build prerequisite
+
+**Status:** blocked by host developer tools.
+
+The selected Command Line Tools combine a Swift 6.3.3 compiler with macOS 26.5
+SDK Swift modules built by 6.3.2. SwiftPM's ManifestAPI also fails to expose
+supported platform constants and does not link when string platform versions
+are used. A temporary macOS 15/iOS 18 manifest declaration failed at the same
+manifest-compilation stage and was reverted without a commit.
+
+The dependency-free probes compile with the installed macOS 15.4 SDK, and MLX
+can access the Metal GPU outside the sandbox. The full package cannot build,
+and `xcrun` cannot find the `metal` compiler. Apple's update catalog currently
+offers only the restart-requiring macOS 26.6 update, not a separate Command
+Line Tools repair.
+
+**Decision:** do not spend 65 GB on the full model until matching Xcode/Command
+Line Tools with the Metal compiler are installed. Continue from this commit
+after that prerequisite is repaired.
+
+The remote GitHub fork is also pending: `gh` is configured for
+`kristopher-miles`, but its token is invalid. Local commits are preserved on
+`research/gpt-oss-120b`, with the public repository configured as `upstream`.
+
 ## Next gate
 
 1. Validate an MXFP4 E2M1 decoder against the official value table.
