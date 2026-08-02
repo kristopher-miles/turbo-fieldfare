@@ -296,10 +296,39 @@ overhead.
 **Decision:** the official file can be the sole model artifact. No `.gturbo`
 expert repack is required for the first GPT-OSS backend.
 
+### G120-008 — Resident BF16 Metal route
+
+**Status:** pass.
+
+Added the minimal decode kernels needed to run layer 0 from its official BF16
+shared-weight slice: RMSNorm, generic BF16 matrix-vector multiplication,
+single-token grouped-query attention, residual addition, the second RMSNorm,
+and router projection. The probe compares Metal with the independent Swift CPU
+oracle using the same deterministic input as G120-004.
+
+The 53,849,344-byte range matched the pinned SHA-256 before execution. After
+one warm-up, the median of 20 complete shared-path command buffers was:
+
+```text
+post-attention max abs error: 4.19616699e-05
+post-attention RMSE: 4.94557707e-06
+normalized MLP input max abs error: 2.05039978e-05
+normalized MLP input RMSE: 3.64382572e-06
+Metal shared path median: 0.569 ms
+CPU experts: 117,39,7,46
+GPU experts: 117,39,7,46
+CPU weights: 0.351707429,0.268993437,0.19683373,0.182465479
+GPU weights: 0.351705551,0.268992513,0.196835876,0.182466045
+```
+
+**Decision:** the official BF16 shared layout is directly usable and its
+decode computation is small relative to cold expert I/O. Next combine the
+shared route with four streamed experts and a weighted reduction for a full
+one-layer Metal validation.
+
 ## Next gate
 
-1. Validate an MXFP4 E2M1 decoder against the official value table.
-2. Measure four parallel 13,236,480-byte reads across 36 layers with uncached
-   I/O on this SSD.
-3. Fetch one real expert range and run a one-layer MoE numerical comparison.
-4. Download the single full model only after the first three gates pass.
+1. Run a full layer through the shared Metal route and four streamed experts.
+2. Extend the layer path into a 36-layer decode loop with bounded KV storage.
+3. Download the sole full model artifact only when the end-to-end loop can use
+   it immediately.

@@ -1,6 +1,6 @@
-// MXFP4 expansion follows OpenAI's Apache-2.0 gpt-oss Metal reference,
-// commit 7b583341fe16729127f6d5b94a7b09ccae97e1a1. Adapted for one streamed
-// expert buffer and TurboFieldfare's runtime source compilation.
+// BF16 and MXFP4 operations follow OpenAI's Apache-2.0 gpt-oss Metal
+// reference, commit 7b583341fe16729127f6d5b94a7b09ccae97e1a1. Adapted for a compact
+// decode-only probe, streamed expert buffers, and runtime source compilation.
 
 #include <metal_common>
 #include <metal_compute>
@@ -12,6 +12,112 @@
 #pragma METAL fp contract(off)
 
 using namespace metal;
+
+kernel void gptoss_bf16_rmsnorm(
+    const device float4* input [[buffer(0)]],
+    const device bfloat4* gain [[buffer(1)]],
+    device float4* output [[buffer(2)]],
+    constant uint& vectorCount [[buffer(3)]],
+    uint threadID [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partials[32];
+    float4 squareSum4 = 0.0f;
+    for (uint index = threadID; index < vectorCount; index += 1024) {
+        const float4 value = input[index];
+        squareSum4 = metal::fma(value, value, squareSum4);
+    }
+    const float2 squareSum2 = squareSum4.xy + squareSum4.zw;
+    const float squareSum = metal::simd_sum(squareSum2.x + squareSum2.y);
+    if (metal::simd_is_first()) {
+        partials[simdgroup] = squareSum;
+    }
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    float total = lane < 32 ? partials[lane] : 0.0f;
+    total = metal::simd_sum(total);
+    const float inverseRMS = metal::precise::rsqrt(
+        total / static_cast<float>(vectorCount * 4) + 1e-5f
+    );
+    for (uint index = threadID; index < vectorCount; index += 1024) {
+        output[index] = input[index] * inverseRMS * static_cast<float4>(gain[index]);
+    }
+}
+
+kernel void gptoss_bf16_matvec(
+    const device float4* input [[buffer(0)]],
+    const device bfloat4* weight [[buffer(1)]],
+    const device bfloat* bias [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint& rows [[buffer(4)]],
+    constant uint& columnVectors [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]],
+    uint simdgroups [[simdgroups_per_threadgroup]]
+) {
+    const uint row = group * simdgroups + simdgroup;
+    if (row >= rows) {
+        return;
+    }
+    input += lane;
+    weight += row * columnVectors + lane;
+    float4 sum4 = 0.0f;
+    for (uint index = lane; index < columnVectors; index += 32) {
+        sum4 = metal::fma(*input, static_cast<float4>(*weight), sum4);
+        input += 32;
+        weight += 32;
+    }
+    const float2 sum2 = sum4.xy + sum4.zw;
+    const float sum = metal::simd_sum(sum2.x + sum2.y);
+    if (metal::simd_is_first()) {
+        output[row] = sum + static_cast<float>(bias[row]);
+    }
+}
+
+kernel void gptoss_decode_attention_token_zero(
+    const device float* qkv [[buffer(0)]],
+    const device bfloat* sinks [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    uint head [[thread_position_in_grid]]
+) {
+    if (head >= 64) {
+        return;
+    }
+    constexpr uint headDimension = 64;
+    constexpr uint queryCount = 64 * headDimension;
+    constexpr uint keyValueCount = 8 * headDimension;
+    constexpr uint queriesPerKVHead = 8;
+    constexpr float yarnMultiplier = 1.3465735902799727f;
+    const uint kvHead = head / queriesPerKVHead;
+    float score = 0.0f;
+    for (uint channel = 0; channel < headDimension; ++channel) {
+        const float query = qkv[head * headDimension + channel] * yarnMultiplier;
+        const float key = qkv[queryCount + kvHead * headDimension + channel]
+            * yarnMultiplier;
+        score = metal::fma(query, key, score);
+    }
+    const float tokenWeight = 1.0f / (
+        1.0f + metal::precise::exp(static_cast<float>(sinks[head]) - score)
+    );
+    const uint valueOffset = queryCount + keyValueCount + kvHead * headDimension;
+    for (uint channel = 0; channel < headDimension; ++channel) {
+        output[head * headDimension + channel] = tokenWeight * qkv[valueOffset + channel];
+    }
+}
+
+kernel void gptoss_add_vectors(
+    const device float* left [[buffer(0)]],
+    const device float* right [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint index [[thread_position_in_grid]]
+) {
+    if (index < count) {
+        output[index] = left[index] + right[index];
+    }
+}
 
 inline float gptoss_mxfp4_dot(
     const device float4* input,
