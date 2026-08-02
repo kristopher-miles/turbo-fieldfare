@@ -9,7 +9,7 @@ public enum Quantization {
     public static let mxfp4GroupSize: Int = 32
     public static let mxfp4MetalScaleOffset: Int = 14
 
-    private static let mxfp4E2M1: [Float] = [
+    static let mxfp4E2M1: [Float] = [
         0, 0.5, 1, 1.5, 2, 3, 4, 6,
         -0.0, -0.5, -1, -1.5, -2, -3, -4, -6,
     ]

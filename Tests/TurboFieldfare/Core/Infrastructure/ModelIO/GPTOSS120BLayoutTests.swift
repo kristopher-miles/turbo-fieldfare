@@ -17,6 +17,15 @@ import Testing
         #expect(GPTOSS120BLayout.expertCacheBytes(slotsPerLayer: 4) < 2 * 1_024 * 1_024 * 1_024)
     }
 
+    @Test func officialMetalLayoutClosesAtPublishedFileSize() {
+        #expect(GPTOSS120BLayout.perLayerSharedBytes == 53_849_344)
+        #expect(GPTOSS120BLayout.metalFirstExpertOffset == 4_244_553_728)
+        #expect(GPTOSS120BLayout.metalExpertOffset(layer: 0, expert: 0) == 4_244_553_728)
+        let end = GPTOSS120BLayout.metalExpertOffset(layer: 35, expert: 127)
+            + GPTOSS120BLayout.expertBytes
+        #expect(end == GPTOSS120BLayout.metalModelBytes)
+    }
+
     @Test func attentionAlternatesSlidingThenFull() {
         let mask = GPTOSS120BLayout.fullAttentionLayerMask
         #expect(mask.count == 36)

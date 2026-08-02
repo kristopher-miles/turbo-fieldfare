@@ -164,6 +164,52 @@ Protocol notes:
 only barely after adding compute. Continue to a real expert-range and one-layer
 numerical gate before downloading the complete model.
 
+### G120-004 — Real layer-0 numerical implementation
+
+**Status:** pass.
+
+Downloaded only the official Metal-file ranges needed for one decode layer:
+
+- Layer-0 shared BF16 tensors: 53,849,344 bytes, SHA-256
+  `09735fc11ac5e4c9226edb19d22d51bea833457586d7d23a1fd11f55991cee6d`.
+- Router-selected experts 117, 39, 7, and 46: 13,236,480 bytes each.
+- Expert SHA-256 values, in route order:
+  `bc9757f67f1aad74b723f67e90879a1cd9eb3bdd9f1158cf2e2a13328c9e1054`,
+  `ee12b5394e794b8d99b06d59aa4affbb931e6d2fabdf9a975a21a369e5ec3033`,
+  `af643453e2f29880d3ed4549d6dd90cdaa68dd3a22b15cd6a6419f93eeeb4c34`,
+  and `0bfb24ba2a4858fb47dc2ced9b5d7a66e060a4364aae56a352217270bfbc5744`.
+
+The Swift CPU oracle runs attention RMSNorm, QKV, position-zero YaRN, the
+attention sink, output projection/residual, MLP RMSNorm, top-4 routing,
+MXFP4 SwiGLU and down projections for all four experts, routed reduction, and
+the final residual. It uses the deterministic input defined by
+`gptoss-one-layer-probe.swift`.
+
+Swift result:
+
+```text
+Experts: 117,39,7,46
+Weights: 0.351707429,0.268993437,0.19683373,0.182465479
+Output[0..<8]: -0.916777611,8.60730076,-4.45275974,0.771379948,-7.0575881,-3.27585959,-5.05733538,2.8102622
+Output sum: 470.856903
+Output L2: 616.545898
+```
+
+An independent MLX implementation on the Metal GPU consumed the same official
+byte ranges. It selected the same four experts. Across all 2,880 output values:
+
+```text
+Swift max abs error: 0.000350952148
+Swift RMSE: 3.15893106e-05
+```
+
+This is consistent with different float reduction orders and clears the
+one-layer numerical gate. The partial 107 MB weight set is temporary and is
+not a second full model.
+
+**Decision:** proceed to the streamed Metal decode backend using the official
+65.24 GB object as the sole full model artifact.
+
 ## Next gate
 
 1. Validate an MXFP4 E2M1 decoder against the official value table.

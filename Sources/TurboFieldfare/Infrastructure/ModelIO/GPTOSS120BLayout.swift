@@ -19,6 +19,40 @@ public enum GPTOSS120BLayout {
     public static let bytesPerPackedPair = 1
     public static let bytesPerScale = 1
     public static let bytesPerBF16 = 2
+    public static let pageBytes = 16_384
+
+    public static let attentionQKVDimension =
+        headDimension * (numAttentionHeads + 2 * numKVHeads)
+
+    public static let attentionNormOffset = 0
+    public static let attentionQKVWeightOffset =
+        attentionNormOffset + hiddenSize * bytesPerBF16
+    public static let attentionQKVBiasOffset =
+        attentionQKVWeightOffset + attentionQKVDimension * hiddenSize * bytesPerBF16
+    public static let attentionSinkOffset =
+        attentionQKVBiasOffset + attentionQKVDimension * bytesPerBF16
+    public static let attentionOutputWeightOffset =
+        attentionSinkOffset + numAttentionHeads * bytesPerBF16
+    public static let attentionOutputBiasOffset =
+        attentionOutputWeightOffset
+            + hiddenSize * numAttentionHeads * headDimension * bytesPerBF16
+    public static let mlpNormOffset =
+        attentionOutputBiasOffset + hiddenSize * bytesPerBF16
+    public static let routerWeightOffset =
+        mlpNormOffset + hiddenSize * bytesPerBF16
+    public static let routerBiasOffset =
+        routerWeightOffset + numExperts * hiddenSize * bytesPerBF16
+    public static let perLayerSharedBytes =
+        routerBiasOffset + numExperts * bytesPerBF16
+
+    public static let metalTokenizerEndOffset = 1_798_345
+    public static let metalWeightsOffset = 1_802_240
+    public static let metalEmbeddingBytes =
+        metalVocabularySize * hiddenSize * bytesPerBF16
+    public static let metalSharedWeightsBytes = 4_242_751_488
+    public static let metalFirstExpertOffset =
+        metalWeightsOffset + metalSharedWeightsBytes
+    public static let metalModelBytes = 65_238_253_568
 
     public static var swigluBlockBytes: Int {
         2 * intermediateSize * hiddenSize / 2
@@ -47,6 +81,16 @@ public enum GPTOSS120BLayout {
     public static var expertBytes: Int {
         swigluBlockBytes + swigluScaleBytes + swigluBiasBytes
             + downBlockBytes + downScaleBytes + downBiasBytes
+    }
+
+    public static var expertLayerBytes: Int {
+        numExperts * expertBytes
+    }
+
+    public static func metalExpertOffset(layer: Int, expert: Int) -> Int {
+        precondition((0..<numLayers).contains(layer))
+        precondition((0..<numExperts).contains(expert))
+        return metalFirstExpertOffset + layer * expertLayerBytes + expert * expertBytes
     }
 
     public static func expertCacheBytes(slotsPerLayer: Int) -> Int {

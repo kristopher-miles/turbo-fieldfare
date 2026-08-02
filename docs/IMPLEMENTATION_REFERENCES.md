@@ -10,6 +10,13 @@ included for broader design context rather than a line-level claim.
 
 ## Model and weights
 
+- OpenAI's [`gpt-oss`](https://github.com/openai/gpt-oss/tree/7b583341fe16729127f6d5b94a7b09ccae97e1a1)
+  reference implementation defines the GPT-OSS architecture, Harmony framing,
+  MXFP4 E2M1 decode, Apple Metal file layout, and numerical behavior used by
+  the research backend. The official
+  [`gpt-oss-120b` Metal object](https://huggingface.co/openai/gpt-oss-120b/tree/b5c939de8f754692c1647ca79fbf85e8c1e70f8a/metal)
+  is the proposed single on-disk model artifact.
+
 - The official [Gemma 4 model card](https://ai.google.dev/gemma/docs/core/model_card_4)
   defines the model family, the 26B A4B mixture-of-experts shape, hybrid
   attention, and intended capabilities.

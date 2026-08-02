@@ -12,6 +12,12 @@ versions included in that product.
 
 ## Model weights
 
+The GPT-OSS research backend reads the official
+[`openai/gpt-oss-120b`](https://huggingface.co/openai/gpt-oss-120b) Metal model
+object. OpenAI publishes the model and reference implementation under Apache
+2.0. The weights are downloaded separately and are not included in this
+repository.
+
 Model weights are not included in this repository. The installer downloads
 the pinned revision
 `0d77464eeb233a2da68ebf9d7dc4edaac7db956d` of
