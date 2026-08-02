@@ -129,6 +129,41 @@ Expert bytes: 13236480
 Four-slot cache bytes: 1906053120
 ```
 
+### G120-003 — Four-expert cold I/O ceiling
+
+**Status:** pass for continued research; interactive speed remains unproven.
+
+The probe prepares exactly 1,906,053,120 incompressible bytes through an
+`F_NOCACHE` descriptor. A run performs four parallel 13,236,480-byte `pread`s
+per layer for 36 layers in a deterministic permutation. Each reported cold
+sample follows a fresh no-cache preparation so the previous read cannot be
+served from unchanged cached pages.
+
+| Sample | Seconds/token | GiB/s | I/O-only tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.309 | 5.738 | 3.232 |
+| 2 | 0.432 | 4.113 | 2.317 |
+| 3 | 0.441 | 4.026 | 2.268 |
+| **Median** | **0.432** | **4.113** | **2.317** |
+
+Two immediate reruns without rewriting the file completed in about 0.105 s
+(~9.5 I/O-only tok/s). They are rejected as unified page-cache artifacts;
+`F_NOCACHE` did not evict pages already populated by the previous read.
+
+Protocol notes:
+
+- The 1.775 GiB payload is exact, but compacted into one temporary file rather
+  than spread across the final 65.24 GB object.
+- The deterministic permutation models scattered large reads, not real router
+  traces or cache hits.
+- The number excludes attention, routing, MXFP4 matrix work, synchronization,
+  sampling, KV traffic, and contention with mapped dense weights.
+- The temporary 1.906 GB file was deleted after measurement.
+
+**Decision:** the SSD clears the 300–500 ms cold-read gate at the median, but
+only barely after adding compute. Continue to a real expert-range and one-layer
+numerical gate before downloading the complete model.
+
 ## Next gate
 
 1. Validate an MXFP4 E2M1 decoder against the official value table.
