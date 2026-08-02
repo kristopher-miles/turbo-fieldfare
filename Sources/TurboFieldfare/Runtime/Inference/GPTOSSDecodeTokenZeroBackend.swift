@@ -5,6 +5,7 @@ public struct GPTOSSDecodeTokenZeroMetrics: Sendable {
     public var sharedMilliseconds: Double = 0
     public var expertReadMilliseconds: Double = 0
     public var expertComputeMilliseconds: Double = 0
+    public var outputHeadMilliseconds: Double = 0
 }
 
 /// Decode-only GPT-OSS research backend for the first token in a sequence.
@@ -111,6 +112,74 @@ public final class GPTOSSDecodeTokenZeroBackend {
         )
     }
 
+    public func greedyToken(
+        inputToken: Int,
+        model: GPTOSSMetalModelFile
+    ) throws -> (token: Int, metrics: GPTOSSDecodeTokenZeroMetrics) {
+        guard (0..<GPTOSS120BLayout.metalVocabularySize).contains(inputToken) else {
+            throw GPTOSSDecodeTokenZeroError.invalidToken(inputToken)
+        }
+        let embeddingOffset = inputToken * GPTOSS120BLayout.hiddenSize
+        let embedding = model.commonWeights.contents().bindMemory(
+            to: UInt16.self,
+            capacity: GPTOSS120BLayout.metalEmbeddingBytes / MemoryLayout<UInt16>.stride
+        )
+        let input = (0..<GPTOSS120BLayout.hiddenSize).map {
+            Quantization.bf16ToFloat(embedding[embeddingOffset + $0])
+        }
+        var decoded = try decode(input: input, model: model)
+        guard let hidden = device.makeBuffer(
+            bytes: decoded.output,
+            length: decoded.output.count * MemoryLayout<Float>.stride
+        ), let normalized = device.makeBuffer(
+            length: GPTOSS120BLayout.hiddenSize * MemoryLayout<Float>.stride
+        ), let logits = device.makeBuffer(
+            length: GPTOSS120BLayout.metalVocabularySize * MemoryLayout<Float>.stride
+        ) else {
+            throw GPTOSSDecodeTokenZeroError.bufferAllocation
+        }
+        let zeroBias = Data(count: GPTOSS120BLayout.metalVocabularySize * MemoryLayout<UInt16>.stride)
+        guard let bias = zeroBias.withUnsafeBytes({
+            device.makeBuffer(bytes: $0.baseAddress!, length: zeroBias.count)
+        }), let commandBuffer = queue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw GPTOSSDecodeTokenZeroError.commandEncoding
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        encodeRMSNorm(
+            encoder: encoder,
+            input: hidden,
+            gain: model.commonWeights,
+            gainOffset: GPTOSS120BLayout.metalFinalNormOffset,
+            output: normalized
+        )
+        encodeMatVec(
+            encoder: encoder,
+            input: normalized,
+            weights: model.commonWeights,
+            weightOffset: GPTOSS120BLayout.metalOutputHeadOffset,
+            bias: bias,
+            biasOffset: 0,
+            output: logits,
+            rows: GPTOSS120BLayout.metalVocabularySize,
+            columns: GPTOSS120BLayout.hiddenSize
+        )
+        encoder.endEncoding()
+        try complete(commandBuffer)
+        decoded.metrics.outputHeadMilliseconds = milliseconds(since: start)
+        let values = UnsafeBufferPointer(
+            start: logits.contents().bindMemory(
+                to: Float.self,
+                capacity: GPTOSS120BLayout.metalVocabularySize
+            ),
+            count: GPTOSS120BLayout.metalVocabularySize
+        )
+        let token = values.indices.max {
+            values[$0] == values[$1] ? $0 > $1 : values[$0] < values[$1]
+        }!
+        return (token, decoded.metrics)
+    }
+
     private func encodeShared(input: MTLBuffer, weights: MTLBuffer, layer: Int) throws {
         guard let commandBuffer = queue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
@@ -129,6 +198,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
             input: attentionInput,
             weights: weights,
             weightOffset: base + GPTOSS120BLayout.attentionQKVWeightOffset,
+            bias: weights,
             biasOffset: base + GPTOSS120BLayout.attentionQKVBiasOffset,
             output: qkv,
             rows: GPTOSS120BLayout.attentionQKVDimension,
@@ -151,6 +221,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
             input: attentionOutput,
             weights: weights,
             weightOffset: base + GPTOSS120BLayout.attentionOutputWeightOffset,
+            bias: weights,
             biasOffset: base + GPTOSS120BLayout.attentionOutputBiasOffset,
             output: projectedAttention,
             rows: GPTOSS120BLayout.hiddenSize,
@@ -174,6 +245,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
             input: normalizedMLPInput,
             weights: weights,
             weightOffset: base + GPTOSS120BLayout.routerWeightOffset,
+            bias: weights,
             biasOffset: base + GPTOSS120BLayout.routerBiasOffset,
             output: routerLogits,
             rows: GPTOSS120BLayout.numExperts,
@@ -294,6 +366,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
         input: MTLBuffer,
         weights: MTLBuffer,
         weightOffset: Int,
+        bias: MTLBuffer,
         biasOffset: Int,
         output: MTLBuffer,
         rows: Int,
@@ -305,7 +378,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
         encoder.setComputePipelineState(matvec)
         encoder.setBuffer(input, offset: 0, index: 0)
         encoder.setBuffer(weights, offset: weightOffset, index: 1)
-        encoder.setBuffer(weights, offset: biasOffset, index: 2)
+        encoder.setBuffer(bias, offset: biasOffset, index: 2)
         encoder.setBuffer(output, offset: 0, index: 3)
         encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.stride, index: 4)
         encoder.setBytes(&columnVectors, length: MemoryLayout<UInt32>.stride, index: 5)
@@ -373,6 +446,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
 
 public enum GPTOSSDecodeTokenZeroError: Error {
     case invalidInput(Int)
+    case invalidToken(Int)
     case missingKernel(String)
     case bufferAllocation
     case commandEncoding

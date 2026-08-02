@@ -59,8 +59,12 @@ public enum GPTOSS120BLayout {
         return metalEmbeddingBytes + layer * perLayerSharedBytes
     }
 
-    public static var metalOutputHeadOffset: Int {
+    public static var metalFinalNormOffset: Int {
         metalEmbeddingBytes + numLayers * perLayerSharedBytes
+    }
+
+    public static var metalOutputHeadOffset: Int {
+        metalFinalNormOffset + hiddenSize * bytesPerBF16
     }
 
     public static var swigluBlockBytes: Int {

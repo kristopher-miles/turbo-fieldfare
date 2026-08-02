@@ -392,9 +392,37 @@ known zero-weight behavior.
 36-layer token-zero run. Embedding lookup, output head, Harmony tokenization,
 and KV-backed token positions are still required for text generation.
 
+### G120-011 — Embedding-to-greedy-token path
+
+**Status:** pass on the exact-layout sparse fixture.
+
+Added BF16 embedding lookup, the final RMSNorm, and the untied 200,014-row
+BF16 output head. The layout now accounts for the 5,760-byte final norm between
+the transformer layers and unembedding matrix. A standalone real-model probe
+accepts the official file and reports a greedy token plus component timings.
+
+The zero-weight fixture deterministically maps token 0 to token 0. Its third,
+fully warm pass reported:
+
+```text
+Greedy shared compute: 14.991 ms
+Greedy expert reads: 0.048 ms
+Greedy expert compute: 19.750 ms
+Greedy output head: 4.086 ms
+Zero-model greedy token: 0
+Identity max abs error: 0
+```
+
+These numbers validate scheduling and offsets, not real-model speed. The
+output-head timing does establish that reading the complete 1.15 GB BF16 head
+is feasible on the GPU when its pages are synthetic and warm.
+
+**Decision:** run this exact path on the one official full artifact now being
+downloaded. A meaningful chat response still requires KV attention and
+Harmony framing; this gate is the first numerically real greedy transition.
+
 ## Next gate
 
-1. Download the sole official Metal model and run the real 36-layer backend.
+1. Finish the sole official Metal model download and run the real greedy path.
 2. Add bounded KV storage and validate token positions beyond zero.
-3. Add embedding lookup and output-head sampling for the first generated
-   token.
+3. Add Harmony tokenization and repeated generation.

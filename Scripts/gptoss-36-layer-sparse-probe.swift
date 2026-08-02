@@ -24,19 +24,25 @@ struct GPTOSS36LayerSparseProbe {
         }
         let cold = try backend.decode(input: input, model: model)
         let warm = try backend.decode(input: input, model: model)
+        let greedy = try backend.greedyToken(inputToken: 0, model: model)
         let errors = zip(warm.output, input).map { abs($0 - $1) }
         print("Layers: \(GPTOSS120BLayout.numLayers)")
         print("Expert slots: \(model.expertStreamers.reduce(0) { $0 + $1.slotCount })")
         report(label: "Cold", metrics: cold.metrics)
         report(label: "Warm", metrics: warm.metrics)
+        report(label: "Greedy", metrics: greedy.metrics)
+        print("Zero-model greedy token: \(greedy.token)")
         print(String(format: "Identity max abs error: %.9g", errors.max()!))
-        guard errors.max() == 0 else { throw ProbeError.identityMismatch }
+        guard errors.max() == 0, greedy.token == 0 else {
+            throw ProbeError.identityMismatch
+        }
     }
 
     private static func report(label: String, metrics: GPTOSSDecodeTokenZeroMetrics) {
         print(String(format: "%@ shared compute: %.3f ms", label, metrics.sharedMilliseconds))
         print(String(format: "%@ expert reads: %.3f ms", label, metrics.expertReadMilliseconds))
         print(String(format: "%@ expert compute: %.3f ms", label, metrics.expertComputeMilliseconds))
+        print(String(format: "%@ output head: %.3f ms", label, metrics.outputHeadMilliseconds))
     }
 
     private static func prepareSparseFixture(path: String) throws {

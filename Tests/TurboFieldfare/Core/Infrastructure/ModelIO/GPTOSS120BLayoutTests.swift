@@ -20,7 +20,8 @@ import Testing
     @Test func officialMetalLayoutClosesAtPublishedFileSize() {
         #expect(GPTOSS120BLayout.perLayerSharedBytes == 53_849_344)
         #expect(GPTOSS120BLayout.metalLayerSharedOffset(layer: 0) == 1_152_080_640)
-        #expect(GPTOSS120BLayout.metalOutputHeadOffset == 3_090_657_024)
+        #expect(GPTOSS120BLayout.metalFinalNormOffset == 3_090_657_024)
+        #expect(GPTOSS120BLayout.metalOutputHeadOffset == 3_090_662_784)
         #expect(GPTOSS120BLayout.metalFirstExpertOffset == 4_244_553_728)
         #expect(GPTOSS120BLayout.metalExpertOffset(layer: 0, expert: 0) == 4_244_553_728)
         let end = GPTOSS120BLayout.metalExpertOffset(layer: 35, expert: 127)
