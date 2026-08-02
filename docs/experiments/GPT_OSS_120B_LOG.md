@@ -326,9 +326,39 @@ decode computation is small relative to cold expert I/O. Next combine the
 shared route with four streamed experts and a weighted reduction for a full
 one-layer Metal validation.
 
+### G120-009 — Complete streamed-expert Metal layer
+
+**Status:** pass.
+
+Extended the probe to load the four layer-0 experts chosen by the GPU router
+through `PreadExpertStreamer`'s aligned, no-copy Metal buffers. The GPU runs
+both MXFP4 projections for each expert, applies the router weights, reduces
+the mixture, and adds the attention residual. All weights are official byte
+ranges; each expert slice has the expected exact 13,236,480-byte size.
+
+After one warm-up, medians of 20 executions were:
+
+```text
+Metal shared path median: 0.624 ms
+Metal four-expert path median: 1.307 ms
+full layer max abs error: 0.00032043457
+full layer RMSE: 2.87678249e-05
+Full output[0..<8]: -0.916771054,8.60731888,-4.45278549,0.771389008,
+                    -7.05758381,-3.27582312,-5.05732822,2.81028843
+```
+
+The compute-only sum is approximately 1.93 ms/layer, or about 70 ms for 36
+layers if later layers behave similarly. This does not include cold expert
+reads; the G120-003 median of 432 ms/token for 1.775 GiB of uncached reads is
+still the relevant worst-case I/O measurement.
+
+**Decision:** numerical correctness and per-layer compute are no longer the
+primary risk. Build the smallest 36-layer decode loop next, keeping four
+expert slots per layer and a short bounded KV cache, before downloading the
+sole 65 GB model artifact.
+
 ## Next gate
 
-1. Run a full layer through the shared Metal route and four streamed experts.
-2. Extend the layer path into a 36-layer decode loop with bounded KV storage.
-3. Download the sole full model artifact only when the end-to-end loop can use
+1. Extend the layer path into a 36-layer decode loop with bounded KV storage.
+2. Download the sole full model artifact only when the end-to-end loop can use
    it immediately.

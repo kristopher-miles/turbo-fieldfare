@@ -119,6 +119,20 @@ kernel void gptoss_add_vectors(
     }
 }
 
+kernel void gptoss_weighted_accumulate(
+    const device float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    constant float& weight [[buffer(2)]],
+    constant uint& replace [[buffer(3)]],
+    uint index [[thread_position_in_grid]]
+) {
+    if (index < 2880) {
+        output[index] = replace != 0
+            ? input[index] * weight
+            : metal::fma(input[index], weight, output[index]);
+    }
+}
+
 inline float gptoss_mxfp4_dot(
     const device float4* input,
     const device uint4* blocks,
