@@ -87,6 +87,7 @@ public final class MetalContext: @unchecked Sendable {
         "logit": "Metal/Sampling",
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",
+        "gptoss_mxfp4": "Metal/GPTOSS",
         "rmsnorm": "Metal/Primitives",
         "rope": "Metal/Primitives",
         "tensorops": "Metal/TensorCore",

@@ -54,6 +54,15 @@ public enum GPTOSS120BLayout {
         metalWeightsOffset + metalSharedWeightsBytes
     public static let metalModelBytes = 65_238_253_568
 
+    public static func metalLayerSharedOffset(layer: Int) -> Int {
+        precondition((0..<numLayers).contains(layer))
+        return metalEmbeddingBytes + layer * perLayerSharedBytes
+    }
+
+    public static var metalOutputHeadOffset: Int {
+        metalEmbeddingBytes + numLayers * perLayerSharedBytes
+    }
+
     public static var swigluBlockBytes: Int {
         2 * intermediateSize * hiddenSize / 2
     }

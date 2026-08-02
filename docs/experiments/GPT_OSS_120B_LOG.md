@@ -357,8 +357,44 @@ primary risk. Build the smallest 36-layer decode loop next, keeping four
 expert slots per layer and a short bounded KV cache, before downloading the
 sole 65 GB model artifact.
 
+### G120-010 — 36-layer token-zero backend
+
+**Status:** pass for token zero; KV-backed subsequent tokens remain open.
+
+Promoted the validated kernels into a reusable backend and ran all 36 layers
+through the strict single-file loader. The test used a logically exact 65.24
+GB sparse fixture with valid metadata and zero-filled weight holes. It
+therefore validates offsets, command scheduling, GPU router readback, four
+cache slots per layer, parallel cache fills, and scratch-buffer reuse without
+creating a second model artifact.
+
+Two passes in the same process produced:
+
+```text
+Layers: 36
+Expert slots: 144
+Cold shared compute: 361.650 ms
+Cold expert reads: 96.206 ms
+Cold expert compute: 68.067 ms
+Warm shared compute: 18.858 ms
+Warm expert reads: 0.065 ms
+Warm expert compute: 29.736 ms
+Identity max abs error: 0
+```
+
+The fixture is deliberately not a model-speed benchmark: sparse zero pages
+make expert reads unrealistically cheap, while the first pass includes virtual
+memory first-touch costs. The warm pass proves that cache hits avoid rereads,
+and the exact identity result proves every layer completed and preserved the
+known zero-weight behavior.
+
+**Decision:** the fork can now consume the sole official model file for a real
+36-layer token-zero run. Embedding lookup, output head, Harmony tokenization,
+and KV-backed token positions are still required for text generation.
+
 ## Next gate
 
-1. Extend the layer path into a 36-layer decode loop with bounded KV storage.
-2. Download the sole full model artifact only when the end-to-end loop can use
-   it immediately.
+1. Download the sole official Metal model and run the real 36-layer backend.
+2. Add bounded KV storage and validate token positions beyond zero.
+3. Add embedding lookup and output-head sampling for the first generated
+   token.
