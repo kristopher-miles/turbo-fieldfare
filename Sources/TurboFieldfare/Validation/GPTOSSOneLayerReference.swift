@@ -122,7 +122,7 @@ public enum GPTOSSOneLayerReference {
         return zip(route.postAttention, mixture).map(+)
     }
 
-    private static func runExpert(input: [Float], weights data: Data) -> [Float] {
+    public static func runExpert(input: [Float], weights data: Data) -> [Float] {
         precondition(data.count == GPTOSS120BLayout.expertBytes)
         return data.withUnsafeBytes { rawWeights in
             let bytes = rawWeights.bindMemory(to: UInt8.self)

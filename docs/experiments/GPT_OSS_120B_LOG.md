@@ -234,6 +234,40 @@ The remote GitHub fork is also pending: `gh` is configured for
 `kristopher-miles`, but its token is invalid. Local commits are preserved on
 `research/gpt-oss-120b`, with the public repository configured as `upstream`.
 
+### G120-006 — Direct runtime-compiled Metal expert
+
+**Status:** pass; supersedes the Metal-compiler portion of G120-005.
+
+TurboFieldfare already compiles `.metal` source with
+`MTLDevice.makeLibrary(source:)`. A direct `swiftc` executable can use that
+same path with the compatible macOS 15.4 SDK, bypassing both broken SwiftPM
+manifest compilation and the missing offline `metal` command.
+
+The probe runs the real layer-0 expert 117 through two runtime-compiled MXFP4
+kernels: the 5,760-row projection plus GPT-OSS SwiGLU, followed by the
+2,880-row down projection. The weight bytes enter a 2 MiB-aligned shared Metal
+buffer through TurboFieldfare's existing `PreadExpertStreamer`; the GPU path
+does not copy them into a second Metal allocation.
+
+Steady-state result after one warm-up, median of 20 executions:
+
+```text
+Expert pread: 1.509 ms
+Metal expert median: 0.532 ms
+Max abs error: 9.53674316e-06
+RMSE: 3.42649145e-07
+```
+
+The 1.509 ms read is a warm 13 MB slice-file read and is not an SSD or
+end-to-end performance claim. The Metal result covers one complete expert and
+matches the CPU oracle across all 2,880 outputs.
+
+**Decision:** continue backend development with a direct research executable.
+SwiftPM packaging remains blocked, but neither Metal compilation nor expert
+streaming is blocked. At four experts per layer, routed expert compute is
+roughly 2.1 ms/layer before scheduling and reduction overhead; cold SSD I/O
+remains the dominant measured cost.
+
 ## Next gate
 
 1. Validate an MXFP4 E2M1 decoder against the official value table.
