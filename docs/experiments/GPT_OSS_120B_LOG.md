@@ -1,0 +1,105 @@
+# GPT-OSS-120B research log
+
+This log records reproducible experiments for adapting TurboFieldfare's
+expert-streaming runtime to `openai/gpt-oss-120b`. The runtime target is a
+16 GiB combined weights/cache/context budget. Smaller Macs are out of scope.
+
+## Storage rule
+
+Keep one full model artifact at most. Small fixtures and temporary I/O probe
+files are allowed, but temporary probe files are deleted after measurement.
+The preferred full artifact is OpenAI's preconverted Metal `model.bin`, because
+it preserves the released MXFP4 MoE weights and avoids a second repack copy.
+
+## Sources pinned for the investigation
+
+- TurboFieldfare upstream: `drumih/turbo-fieldfare@b230bfa`
+- OpenAI reference code: `openai/gpt-oss@7b583341`
+- OpenAI Metal model revision: Hugging Face commit
+  `b5c939de8f754692c1647ca79fbf85e8c1e70f8a`
+- Metal model object: 65,238,253,568 bytes, byte-range capable, linked SHA-256
+  `0f3d5b8a213f146ec29296dad5c3370844d95ba9d21e8dc49f7e61e6e9ee9042`
+
+## Target machine
+
+- MacBook Pro `Mac15,10`
+- Apple M3 Max, 14 CPU cores (10 performance, 4 efficiency)
+- 36 GB unified memory; experiments enforce a 16 GiB runtime target
+- macOS 26, Darwin 25.5.0
+- Apple Swift 6.3.3
+- Internal APFS volume: 221 GiB free at start
+
+## Derived storage budget
+
+OpenAI's Metal layout stores the two MoE projections, their MXFP4 block scales,
+and BF16 biases contiguously per expert. For hidden/intermediate size 2,880:
+
+| Component | Bytes per expert |
+| --- | ---: |
+| SwiGLU blocks | 8,294,400 |
+| SwiGLU scales | 518,400 |
+| SwiGLU bias | 11,520 |
+| Down blocks | 4,147,200 |
+| Down scales | 259,200 |
+| Down bias | 5,760 |
+| **Total** | **13,236,480** |
+
+Four slots for each of 36 layers reserve 1,906,053,120 bytes (1.775 GiB).
+The official Metal file's BF16 shared region is approximately 4.24 GB, before
+KV cache and scratch. This is already compatible with the 16 GiB research
+budget without secondary dense-weight quantization, though later quantization
+would leave more room for context and cache.
+
+## Experiment ledger
+
+### G120-000 — Workspace and baseline
+
+**Status:** environment blocker identified; research can continue.
+
+- Cloned upstream into `turbo-fieldfare-gpt-oss` and created branch
+  `research/gpt-oss-120b`.
+- Renamed the public checkout remote to `upstream`; a user-owned `origin` will
+  be added after GitHub CLI authentication is repaired.
+- The unmodified package does not parse with the currently selected Command
+  Line Tools: its ManifestAPI does not expose `.v26`, and using the equivalent
+  string platform target then exposes a compiler/ManifestAPI ABI mismatch.
+- No full Xcode installation or alternate toolchain is present.
+- Direct `swiftc` compilation remains available for dependency-free probes.
+
+Exact failed command:
+
+```text
+swift build -c release
+```
+
+Primary error:
+
+```text
+Package.swift:7:17: error: reference to member 'v26' cannot be resolved
+```
+
+### G120-001 — Candidate checkpoint/layout selection
+
+**Status:** pass.
+
+OpenAI already publishes an accurate Apple Metal implementation and one
+preconverted 65.24 GB model object. Its layout is a useful source format for
+TurboFieldfare: shared weights occupy a prefix, followed by 36 layer regions;
+each layer contains 128 fixed-size, expert-contiguous blobs. This means the
+fork can stream expert byte ranges directly from the official file and avoid
+holding both a source checkpoint and a `.gturbo` repack.
+
+The official runtime maps and advises the complete weight object, so it is not
+itself the low-memory solution. The fork will reuse TurboFieldfare's bounded
+`pread` cache and treat the OpenAI layout as its on-disk source.
+
+**Decision:** use OpenAI's official Metal object, not a community MLX/GGUF
+requantization, unless numerical or range-layout validation later fails.
+
+## Next gate
+
+1. Validate an MXFP4 E2M1 decoder against the official value table.
+2. Measure four parallel 13,236,480-byte reads across 36 layers with uncached
+   I/O on this SSD.
+3. Fetch one real expert range and run a one-layer MoE numerical comparison.
+4. Download the single full model only after the first three gates pass.
