@@ -268,6 +268,34 @@ streaming is blocked. At four experts per layer, routed expert compute is
 roughly 2.1 ms/layer before scheduling and reduction overhead; cold SSD I/O
 remains the dominant measured cost.
 
+### G120-007 — Single-file low-memory loader
+
+**Status:** pass.
+
+Added a strict loader for the pinned OpenAI Metal object. It validates the
+65,238,253,568-byte file and architecture/tokenizer header, maps only the
+4,242,751,488-byte shared-weight region, and reuses `PreadExpertStreamer` to
+create four cache slots for each of 36 layer regions inside the same file.
+
+The direct probe used a logically exact 65.24 GB sparse fixture. Its physical
+disk usage was 16 KiB; it was deleted immediately after the test.
+
+```text
+Common mapped bytes: 4242751488
+Layer streamers: 36
+Expert slots: 144
+Expert slot bytes: 1906053120
+```
+
+The 4.24 GB common region successfully wrapped in one `MTLBuffer`, and the
+1.906 GB expert-slot capacity allocated lazily without touching every page.
+This establishes the initial static model/cache budget at about 6.15 GB before
+KV cache, scratch, live pages retained by the filesystem, and application
+overhead.
+
+**Decision:** the official file can be the sole model artifact. No `.gturbo`
+expert repack is required for the first GPT-OSS backend.
+
 ## Next gate
 
 1. Validate an MXFP4 E2M1 decoder against the official value table.
