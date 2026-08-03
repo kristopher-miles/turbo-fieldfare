@@ -519,9 +519,50 @@ budget are viable. The next blocker to usable text is tokenizer/Harmony
 framing rather than model execution. After that, benchmark a meaningful
 prompt and enough generated tokens to expose sustained expert-cache behavior.
 
+### G120-014 — Embedded o200k tokenizer and Harmony text
+
+**Status:** pass; the real model generated a correctly framed text response.
+
+The official artifact's 1.8 MB prefix contains the o200k regex and all 199,998
+text-token byte strings. Added a local byte-pair encoder/decoder that loads
+that prefix directly, so this path needs neither Hugging Face sidecars nor a
+second model/tokenizer download. Minimal Harmony framing follows the official
+Metal example by inserting the pinned start, message, end, and channel IDs.
+
+The first prompt contained the standard system metadata and the user request
+`Reply with one word: Hi`. Its 72 tokens were processed sequentially through
+the real recurrent backend. Greedy generation returned:
+
+```text
+analysis<|message|>Need to reply with one word: "Hi".<|end|>
+<|start|>assistant<|channel|>final<|message|>Hi<|return|>
+```
+
+Measured end to end with a 512-token KV allocation:
+
+```text
+Sequential prefill: 16197.058 ms (4.445 token/s)
+Recurrent decode: 213.405 ms/token (4.686 token/s)
+Maximum resident set size: 2033205248 bytes
+Peak memory footprint: 2235435672 bytes
+```
+
+The response reached the correct `analysis` and `final` channels and stopped
+on the Harmony return token. The tokenizer's successful 72-token round trip
+and coherent model output provide an end-to-end check of its ranks, UTF-8
+decoding, control IDs, and prompt order.
+
+**Decision:** the research fork has crossed the basic practicality gate on
+this Mac: the sole 65.24 GB artifact produces structured text around 4.7
+token/s while the tested process footprint stays well below the 16 GB target.
+Sequential prefill remains the largest usability weakness; longer and colder
+runs are needed before treating this as sustained production throughput.
+
 ## Next gate
 
-1. Load the artifact's o200k tokenizer and add minimal Harmony prompt framing.
-2. Decode and inspect a deterministic multi-token response as text.
-3. Measure sustained multi-token decode under page-cache pressure and real
-   context rather than independent token-zero transitions.
+1. Add a repeatable longer-run benchmark with expert-cache and physical-read
+   counters under page-cache pressure.
+2. Batch or group prompt prefill instead of issuing one full decode per input
+   token.
+3. Promote the research probe into a small CLI only after those measurements
+   justify the runtime path.

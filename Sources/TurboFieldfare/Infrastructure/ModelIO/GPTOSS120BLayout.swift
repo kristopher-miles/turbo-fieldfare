@@ -46,6 +46,10 @@ public enum GPTOSS120BLayout {
         routerBiasOffset + numExperts * bytesPerBF16
 
     public static let metalTokenizerEndOffset = 1_798_345
+    public static let metalTokenizerRegexOffset = 404
+    public static let metalTokenizerRegexBytes = 275
+    public static let metalTokenizerTokensOffset =
+        metalTokenizerRegexOffset + metalTokenizerRegexBytes
     public static let metalWeightsOffset = 1_802_240
     public static let metalEmbeddingBytes =
         metalVocabularySize * hiddenSize * bytesPerBF16
