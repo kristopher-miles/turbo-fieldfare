@@ -22,21 +22,49 @@ struct GPTOSSRealModelProbe {
             queue: queue,
             library: library
         )
-        let result = try backend.greedyToken(inputToken: inputToken, model: model)
-        let metrics = result.metrics
+        let cold = try backend.greedyToken(inputToken: inputToken, model: model)
+        let warm = try backend.greedyToken(inputToken: inputToken, model: model)
         print("Input token: \(inputToken)")
-        print("Greedy output token: \(result.token)")
-        print(String(format: "Shared compute: %.3f ms", metrics.sharedMilliseconds))
-        print(String(format: "Expert reads: %.3f ms", metrics.expertReadMilliseconds))
-        print(String(format: "Expert compute: %.3f ms", metrics.expertComputeMilliseconds))
-        print(String(format: "Output head: %.3f ms", metrics.outputHeadMilliseconds))
-        let total = metrics.sharedMilliseconds + metrics.expertReadMilliseconds
+        print("Greedy output token: \(cold.token)")
+        report(label: "Cold", metrics: cold.metrics)
+        report(label: "Warm", metrics: warm.metrics)
+        guard cold.token == warm.token else { throw ProbeError.unstableOutput }
+
+        var routedTotals: [Double] = []
+        for token in 1...8 {
+            let result = try backend.greedyToken(inputToken: token, model: model)
+            let total = totalMilliseconds(result.metrics)
+            routedTotals.append(total)
+            print(String(
+                format: "Route token %d -> %d: %.3f ms (expert reads %.3f ms)",
+                token, result.token, total, result.metrics.expertReadMilliseconds
+            ))
+        }
+        routedTotals.sort()
+        print(String(
+            format: "Changing-route median: %.3f ms (%.3f token/s)",
+            routedTotals[routedTotals.count / 2],
+            1_000 / routedTotals[routedTotals.count / 2]
+        ))
+    }
+
+    private static func report(label: String, metrics: GPTOSSDecodeTokenZeroMetrics) {
+        print(String(format: "%@ shared compute: %.3f ms", label, metrics.sharedMilliseconds))
+        print(String(format: "%@ expert reads: %.3f ms", label, metrics.expertReadMilliseconds))
+        print(String(format: "%@ expert compute: %.3f ms", label, metrics.expertComputeMilliseconds))
+        print(String(format: "%@ output head: %.3f ms", label, metrics.outputHeadMilliseconds))
+        let total = totalMilliseconds(metrics)
+        print(String(format: "%@ total: %.3f ms (%.3f token/s)", label, total, 1_000 / total))
+    }
+
+    private static func totalMilliseconds(_ metrics: GPTOSSDecodeTokenZeroMetrics) -> Double {
+        metrics.sharedMilliseconds + metrics.expertReadMilliseconds
             + metrics.expertComputeMilliseconds + metrics.outputHeadMilliseconds
-        print(String(format: "Total: %.3f ms (%.3f token/s)", total, 1_000 / total))
     }
 }
 
 private enum ProbeError: Error {
     case usage
     case noMetal
+    case unstableOutput
 }

@@ -421,8 +421,62 @@ is feasible on the GPU when its pages are synthetic and warm.
 downloaded. A meaningful chat response still requires KV attention and
 Harmony framing; this gate is the first numerically real greedy transition.
 
+### G120-012 — Official 120B artifact and real Metal sweep
+
+**Status:** pass for independent token-zero transitions; autoregressive text
+generation remains open.
+
+The official Metal artifact completed at exactly 65,238,253,568 bytes. Its
+full SHA-256 is
+`0f3d5b8a213f146ec29296dad5c3370844d95ba9d21e8dc49f7e61e6e9ee9042`,
+matching the pinned Xet object ID. It is the sole full model artifact and now
+lives at `models/metal/model.bin`.
+
+The first run after the download exercised all 36 real layers, streamed 144
+real experts, and completed the untied output head:
+
+```text
+Input token: 0
+Greedy output token: 279
+Shared compute: 1925.651 ms
+Expert reads: 290.036 ms
+Expert compute: 63.964 ms
+Output head: 4.103 ms
+Total: 2283.754 ms (0.438 token/s)
+Peak memory footprint: 2052835608 bytes
+```
+
+That pass includes first-touch page faults across the mapped common weights.
+After the artifact had been scanned and the filesystem cache was warm, a
+ten-transition sweep in one process measured:
+
+```text
+Token 0 first pass: 535.631 ms (1.867 token/s)
+Token 0 identical-route cache hit: 44.815 ms (22.314 token/s)
+Changing-route median: 186.314 ms (5.367 token/s)
+Changing-route expert-read range: 76.699...154.642 ms
+Maximum resident set size: 1933475840 bytes
+Peak memory footprint: 2060077408 bytes
+```
+
+The identical-route result is an all-expert-cache-hit upper bound. The
+changing-route sweep exercises real router variation but still benefits from
+warm filesystem pages and has no KV cache or context. It must not be treated
+as sustained text-generation throughput. G120-003's 432 ms median for 1.775
+GiB of physical uncached expert reads remains the conservative I/O-only
+reference.
+
+**Decision:** stage-two inference is practical enough to continue on this
+Mac. The real model fits the probe's four-slot-per-layer design with an
+observed process peak near 2.06 GB, although that excludes filesystem cache,
+future KV storage, and other system memory. The next meaningful gate is a
+bounded KV-backed decode at positions beyond zero, followed by Harmony and a
+sustained autoregressive benchmark.
+
 ## Next gate
 
-1. Finish the sole official Metal model download and run the real greedy path.
-2. Add bounded KV storage and validate token positions beyond zero.
-3. Add Harmony tokenization and repeated generation.
+1. Add bounded KV storage and validate token positions beyond zero against an
+   independent reference.
+2. Add Harmony tokenization and repeated generation.
+3. Measure sustained multi-token decode under page-cache pressure and real
+   context rather than independent token-zero transitions.
