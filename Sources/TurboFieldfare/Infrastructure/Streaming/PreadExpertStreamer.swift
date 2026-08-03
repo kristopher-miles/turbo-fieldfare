@@ -301,6 +301,14 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         return adviseRanges(expertAdviceRanges(experts: misses), requested: misses.count)
     }
 
+    public func resetCacheHistory() {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        useClock = 0
+        slotLastUse = [Int](repeating: 0, count: slotCount)
+        expertUseCount = [Int](repeating: 0, count: expertUseCount.count)
+    }
+
     static func coalescedAdjacentAdviceRanges(_ ranges: [(offset: UInt64, count: UInt64)])
         -> [(offset: UInt64, count: UInt64)] {
         let sorted = ranges.filter { $0.count > 0 }.sorted {

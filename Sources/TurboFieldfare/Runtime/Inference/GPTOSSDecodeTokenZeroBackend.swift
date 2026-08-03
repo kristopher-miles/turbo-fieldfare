@@ -11,7 +11,19 @@ public struct GPTOSSDecodeTokenZeroMetrics: Sendable {
     public var expertBytesRead: UInt64 = 0
 }
 
-/// Decode-only GPT-OSS research backend with a bounded float32 KV cache.
+public enum GPTOSSKVPrecision: String, Sendable {
+    case float16
+    case float32
+
+    var bytesPerElement: Int {
+        switch self {
+        case .float16: MemoryLayout<Float16>.stride
+        case .float32: MemoryLayout<Float>.stride
+        }
+    }
+}
+
+/// Decode-only GPT-OSS research backend with a bounded configurable-precision KV cache.
 public final class GPTOSSDecodeTokenZeroBackend {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -42,20 +54,29 @@ public final class GPTOSSDecodeTokenZeroBackend {
     private let kvCache: MTLBuffer
     private let maxKVTokens: Int
     private let kvFloatsPerLayer: Int
+    private let kvBytesPerElement: Int
+    private let activeExpertCount: Int
     private var nextPosition = 0
 
     public init(
         device: MTLDevice,
         queue: MTLCommandQueue,
         library: MTLLibrary,
-        maxKVTokens: Int = 4_096
+        maxKVTokens: Int = 4_096,
+        activeExpertCount: Int = GPTOSS120BLayout.topKExperts,
+        kvPrecision: GPTOSSKVPrecision = .float32
     ) throws {
         guard (1...GPTOSS120BLayout.maxContextLength).contains(maxKVTokens) else {
             throw GPTOSSDecodeTokenZeroError.invalidMaxKVTokens(maxKVTokens)
         }
+        guard (3...GPTOSS120BLayout.topKExperts).contains(activeExpertCount) else {
+            throw GPTOSSDecodeTokenZeroError.invalidActiveExpertCount(activeExpertCount)
+        }
         self.device = device
         self.queue = queue
         self.maxKVTokens = maxKVTokens
+        self.activeExpertCount = activeExpertCount
+        kvBytesPerElement = kvPrecision.bytesPerElement
         let floatsPerLayer = GPTOSS120BLayout.numKVHeads * maxKVTokens * 2
             * GPTOSS120BLayout.headDimension
         kvFloatsPerLayer = floatsPerLayer
@@ -67,8 +88,14 @@ public final class GPTOSSDecodeTokenZeroBackend {
         }
         rmsnorm = try pipeline("gptoss_bf16_rmsnorm")
         matvec = try pipeline("gptoss_bf16_matvec")
-        rope = try pipeline("gptoss_rope_store_kv")
-        attention = try pipeline("gptoss_decode_attention")
+        rope = try pipeline(
+            kvPrecision == .float16 ? "gptoss_rope_store_kv_fp16" : "gptoss_rope_store_kv"
+        )
+        attention = try pipeline(
+            kvPrecision == .float16
+                ? "gptoss_decode_attention_fp16"
+                : "gptoss_decode_attention"
+        )
         add = try pipeline("gptoss_add_vectors")
         swiglu = try pipeline("gptoss_mxfp4_swiglu")
         down = try pipeline("gptoss_mxfp4_down")
@@ -104,8 +131,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
         memset(outputBias.contents(), 0, outputBias.length)
         self.outputBias = outputBias
         guard let kvCache = device.makeBuffer(
-            length: GPTOSS120BLayout.numLayers * floatsPerLayer
-                * MemoryLayout<Float>.stride,
+            length: GPTOSS120BLayout.numLayers * floatsPerLayer * kvBytesPerElement,
             options: .storageModePrivate
         ) else {
             throw GPTOSSDecodeTokenZeroError.bufferAllocation
@@ -302,7 +328,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
         )
         var tokenPosition = UInt32(position)
         var tokenCapacity = UInt32(maxKVTokens)
-        let kvOffset = layer * kvFloatsPerLayer * MemoryLayout<Float>.stride
+        let kvOffset = layer * kvFloatsPerLayer * kvBytesPerElement
         encoder.setComputePipelineState(rope)
         encoder.setBuffer(qkv, offset: 0, index: 0)
         encoder.setBuffer(kvCache, offset: kvOffset, index: 1)
@@ -386,7 +412,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
         )
         let ids = logits.indices.sorted {
             logits[$0] == logits[$1] ? $0 < $1 : logits[$0] > logits[$1]
-        }.prefix(GPTOSS120BLayout.topKExperts)
+        }.prefix(activeExpertCount)
         let maximum = ids.map { logits[$0] }.max()!
         let unnormalized = ids.map { exp(logits[$0] - maximum) }
         let denominator = unnormalized.reduce(0, +)
@@ -397,8 +423,8 @@ public final class GPTOSSDecodeTokenZeroBackend {
         experts: [(buffer: MTLBuffer, offset: UInt64, size: UInt64)],
         weights: [Float]
     ) throws {
-        guard experts.count == GPTOSS120BLayout.topKExperts,
-              weights.count == GPTOSS120BLayout.topKExperts,
+        guard (3...GPTOSS120BLayout.topKExperts).contains(experts.count),
+              weights.count == experts.count,
               let commandBuffer = queue.makeCommandBuffer() else {
             throw GPTOSSDecodeTokenZeroError.commandEncoding
         }
@@ -569,6 +595,7 @@ public enum GPTOSSDecodeTokenZeroError: Error {
     case invalidInput(Int)
     case invalidToken(Int)
     case invalidMaxKVTokens(Int)
+    case invalidActiveExpertCount(Int)
     case kvCacheFull(Int)
     case missingKernel(String)
     case bufferAllocation

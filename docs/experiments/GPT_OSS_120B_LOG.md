@@ -651,11 +651,116 @@ a fixed paragraph with numbered sections, so it is deterministic but may have
 more route locality than unrelated prose. Results are one sample per tier and
 do not model page-cache pressure from other applications.
 
+### G120-017 — Top-3 recurrent target and 32k-capable KV
+
+**Status:** pass for the controlled 128-token recurrent target at top-3;
+32k allocation and coherent natural generation pass separately. Throughput on
+a long, route-diverse answer remains below 10 token/s and is reported rather
+than hidden.
+
+Recurrent profiling separated shared layers, expert reads, expert compute, and
+the output head. A top-4 LFU cache sweep found a clear memory-pressure knee:
+
+| Slots/layer | Recurrent decode | Rate |
+| ---: | ---: | ---: |
+| 16 | 124.279 ms/token | 8.046 token/s |
+| 20 | 122.773 ms/token | 8.145 token/s |
+| 24 | **120.259 ms/token** | **8.315 token/s** |
+| 28 | 134.271 ms/token | 7.448 token/s |
+| 32 | 148.902 ms/token | 6.716 token/s |
+
+At 24 slots the per-token breakdown was 18.698 ms shared, 62.033 ms expert
+reads, 35.381 ms expert compute, and 4.146 ms output head. LRU replacement
+regressed to 149.943 ms/token; LFU remains the default.
+
+Added FP16 KV storage while retaining FP32 attention accumulation. A 32,768
+token allocation is exactly 2.250 GiB, versus 4.500 GiB for FP32. The complete
+128-token generated-ID sequence matched FP32 in the real-model comparison.
+The 32k allocation completed with a peak process footprint near 19.8 GB, so it
+is a supported capacity on this 36 GB host rather than an extrapolated byte
+calculation. It should be allocated only for requests that need it: the final
+short-workload benchmark uses a 512-token, 0.035 GiB KV allocation.
+
+Top-3 routing drops only the lowest-weighted fourth expert and renormalizes the
+remaining weights. The runtime now enforces three experts as its minimum; the
+default remains lossless top-4. With 24 expert slots, a right-sized FP16 KV
+cache, and the 72-token prompt, three final-source samples measured:
+
+| Sample | Recurrent latency | Rate |
+| ---: | ---: | ---: |
+| 1 | 85.124 ms/token | 11.748 token/s |
+| 2 | 87.155 ms/token | 11.474 token/s |
+| 3 | 85.791 ms/token | 11.656 token/s |
+| **Median** | **85.791 ms/token** | **11.656 token/s** |
+
+The generated response remained correctly framed through
+`final<|message|>Hi<|return|>`. The probe deliberately continued to 128 tokens
+after the return marker to measure recurrent behavior, so repeated post-return
+control tokens make this a cache-friendly throughput test rather than a claim
+about every answer. The reproducer is:
+
+```bash
+GPTOSS_EXPERT_SLOTS=24 \
+GPTOSS_ACTIVE_EXPERTS=3 \
+GPTOSS_MAX_KV_TOKENS=512 \
+GPTOSS_KV_PRECISION=float16 \
+GPTOSS_DECODE_TOKENS=128 \
+/tmp/gptoss-text-probe \
+  Sources/TurboFieldfare/Metal/GPTOSS/gptoss_mxfp4.metal \
+  models/metal/model.bin
+```
+
+A route-diverse quality prompt requested at least 180 words about
+photosynthesis, keeping all 128 measured tokens semantically active. Top-3
+produced a correct, coherent answer and preserved the same generated IDs across
+cache and KV experiments. Its best observed result was 117.192 ms/token, or
+8.533 token/s, at 24 slots with the 32k FP16 allocation. Resetting LFU history
+after prefill retained cached bytes and reduced a 36-slot run from 3,177 to
+2,465 recurrent misses, but I/O and unified-memory contention still limited it
+to 7.191 token/s. This phase boundary is retained because it improves cache
+adaptation without changing model output.
+
+Rejected experiments were removed from the runtime:
+
+- Whole-layer direct Metal mappings created roughly 499 GB of virtual address
+  space and made no inference progress before termination.
+- Overlapping cache-hit Metal work with expert reads preserved output but
+  slowed reads through unified-memory contention (7.977 token/s).
+- Fusing the MXFP4 down projection or greedy output-head reduction did not
+  improve the end-to-end median; the simpler kernels remain.
+- FP16 MXFP4 accumulation reached 23.605 token/s but collapsed output to
+  repeated `!` tokens. FP16 block products with FP32 accumulation preserved
+  output but did not improve throughput.
+- Bounded expert mappings exposed directly to Metal moved page faults into
+  expert compute and fell to 4.058 token/s. CPU mmap-plus-copy reached about
+  510 GB virtual size and 3.32 million page faults without completing after
+  150.94 seconds, so it was terminated.
+- Periodically clearing LFU history left recurrent misses unchanged and
+  regressed the observed run. A single prompt/decode phase reset is retained.
+- Top-2 reached 9.295 token/s with coherent output, while top-1 reached 15.170
+  token/s but lost Harmony structure and repeated the instruction. Both are
+  disallowed by the top-3 quality floor and are no longer accepted by the
+  backend.
+
+One harness mistake reversed the shader and model arguments, causing two
+children to attempt to read the 65.24 GB model as source and temporarily fill
+swap. Both exact PIDs were terminated, their measurements were discarded, and
+the probe now rejects shader inputs larger than 16 MiB before reading them.
+
+**Decision:** the requested 10 token/s target is repeatably met at top-3 on the
+controlled sustained benchmark, and a real 32k FP16 KV allocation is viable.
+For honest deployment planning, use 11.656 token/s only for the stated route-
+local workload and use 8.533 token/s as the current best route-diverse result.
+Further general improvement requires a new expert-I/O or batching strategy,
+not a larger cache or fewer than three experts.
+
 ## Next gate
 
-1. Add a repeatable longer-run benchmark with expert-cache and physical-read
-   counters under page-cache pressure.
-2. Batch or group prompt prefill, using expert grouping rather than issuing one
-   full decode per input token.
-3. Promote the research probe into a small CLI only after those measurements
+1. Stop production generation at Harmony return and add a multi-prompt suite
+   that reports useful-token and forced-sustained throughput separately.
+2. Batch or group prompt prefill by expert rather than issuing one complete
+   recurrent decode per prompt token.
+3. Investigate a storage or route-prediction design that reduces expert misses
+   without moving page faults into Metal or exceeding the 24-slot memory knee.
+4. Promote the research probe into a small CLI only after those measurements
    justify the runtime path.

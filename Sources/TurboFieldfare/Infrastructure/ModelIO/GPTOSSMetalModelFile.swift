@@ -35,7 +35,12 @@ public final class GPTOSSMetalModelFile: @unchecked Sendable {
     public let commonWeights: MTLBuffer
     public let expertStreamers: [PreadExpertStreamer]
 
-    public init(path: String, device: MTLDevice, slotsPerLayer: Int = 4) throws {
+    public init(
+        path: String,
+        device: MTLDevice,
+        slotsPerLayer: Int = 4,
+        cachePolicy: ExpertCachePolicy = .lfu
+    ) throws {
         precondition(slotsPerLayer >= GPTOSS120BLayout.topKExperts)
         let descriptor = open(path, O_RDONLY)
         guard descriptor >= 0 else {
@@ -89,7 +94,8 @@ public final class GPTOSSMetalModelFile: @unchecked Sendable {
             streamers.append(try PreadExpertStreamer(
                 layout: layout,
                 device: device,
-                slotCount: slotsPerLayer
+                slotCount: slotsPerLayer,
+                cachePolicy: cachePolicy
             ))
         }
         self.expertStreamers = streamers
@@ -100,12 +106,18 @@ public final class GPTOSSMetalModelFile: @unchecked Sendable {
         try loadExpertsWithMetrics(layer: layer, expertIDs: expertIDs).buffers
     }
 
+    public func resetExpertCacheHistory() {
+        for streamer in expertStreamers {
+            streamer.resetCacheHistory()
+        }
+    }
+
     public func loadExpertsWithMetrics(
         layer: Int,
         expertIDs: [Int]
     ) throws -> GPTOSSExpertLoad {
         precondition((0..<GPTOSS120BLayout.numLayers).contains(layer))
-        precondition(expertIDs.count == GPTOSS120BLayout.topKExperts)
+        precondition((3...GPTOSS120BLayout.topKExperts).contains(expertIDs.count))
         let streamer = expertStreamers[layer]
         let plan = streamer.planExpertsCached(experts: expertIDs)
         return try GPTOSSExpertLoad(

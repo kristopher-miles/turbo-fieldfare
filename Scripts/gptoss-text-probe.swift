@@ -6,7 +6,13 @@ import Metal
 struct GPTOSSTextProbe {
     static func main() throws {
         guard (3...4).contains(CommandLine.arguments.count) else { throw ProbeError.usage }
-        let shader = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
+        let shaderPath = CommandLine.arguments[1]
+        let shaderAttributes = try FileManager.default.attributesOfItem(atPath: shaderPath)
+        guard let shaderSize = shaderAttributes[.size] as? NSNumber,
+              shaderSize.intValue <= 16 * 1_024 * 1_024 else {
+            throw ProbeError.invalidShaderPath(shaderPath)
+        }
+        let shader = try String(contentsOfFile: shaderPath, encoding: .utf8)
         let modelPath = CommandLine.arguments[2]
         let user = CommandLine.arguments.count == 4
             ? CommandLine.arguments[3]
@@ -39,18 +45,36 @@ struct GPTOSSTextProbe {
         let library = try device.makeLibrary(source: shader, options: options)
         let expertSlots = ProcessInfo.processInfo.environment["GPTOSS_EXPERT_SLOTS"]
             .flatMap(Int.init) ?? 12
+        let cachePolicy = ProcessInfo.processInfo.environment["GPTOSS_CACHE_POLICY"]
+            .flatMap(ExpertCachePolicy.init(rawValue:)) ?? .lfu
         let model = try GPTOSSMetalModelFile(
             path: modelPath,
             device: device,
-            slotsPerLayer: expertSlots
+            slotsPerLayer: expertSlots,
+            cachePolicy: cachePolicy
         )
-        print("Expert cache slots/layer: \(expertSlots)")
+        print("Expert cache: \(expertSlots) slots/layer, \(cachePolicy.rawValue)")
+        let activeExperts = ProcessInfo.processInfo.environment["GPTOSS_ACTIVE_EXPERTS"]
+            .flatMap(Int.init) ?? GPTOSS120BLayout.topKExperts
+        print("Active experts/token: \(activeExperts)")
+        let maxKVTokens = ProcessInfo.processInfo.environment["GPTOSS_MAX_KV_TOKENS"]
+            .flatMap(Int.init) ?? max(512, prompt.count + 32)
+        let kvPrecision = ProcessInfo.processInfo.environment["GPTOSS_KV_PRECISION"]
+            .flatMap(GPTOSSKVPrecision.init(rawValue:)) ?? .float32
         let backend = try GPTOSSDecodeTokenZeroBackend(
             device: device,
             queue: queue,
             library: library,
-            maxKVTokens: max(512, prompt.count + 32)
+            maxKVTokens: maxKVTokens,
+            activeExpertCount: activeExperts,
+            kvPrecision: kvPrecision
         )
+        print(String(
+            format: "KV cache: %d tokens, %@, %.3f GiB",
+            maxKVTokens,
+            kvPrecision.rawValue,
+            Double(backend.kvCacheBytes) / 1_073_741_824
+        ))
 
         backend.reset()
         var firstOutput = 0
@@ -86,17 +110,25 @@ struct GPTOSSTextProbe {
         ))
         printBreakdown(prefillMetrics)
 
+        model.resetExpertCacheHistory()
         var generated = [firstOutput]
         var decodeMilliseconds = 0.0
-        while generated.count < 32,
-              generated.last != GPTOSSTokenizer.returnID,
-              generated.last != GPTOSSTokenizer.endOfTextID {
+        var decodeMetrics = GPTOSSDecodeTokenZeroMetrics()
+        let benchmarkDecodeTokens = ProcessInfo.processInfo.environment[
+            "GPTOSS_DECODE_TOKENS"
+        ].flatMap(Int.init)
+        let generatedTokenLimit = benchmarkDecodeTokens ?? 32
+        while generated.count < generatedTokenLimit,
+              benchmarkDecodeTokens != nil
+                || (generated.last != GPTOSSTokenizer.returnID
+                    && generated.last != GPTOSSTokenizer.endOfTextID) {
             let result = try backend.greedyNextToken(
                 inputToken: generated.last!,
                 model: model
             )
             generated.append(result.token)
             decodeMilliseconds += totalMilliseconds(result.metrics)
+            accumulate(result.metrics, into: &decodeMetrics)
         }
         let measuredTokens = max(0, generated.count - 1)
         print("Generated IDs: \(generated.map(String.init).joined(separator: ","))")
@@ -106,6 +138,19 @@ struct GPTOSSTextProbe {
                 format: "Recurrent decode: %.3f ms/token (%.3f token/s)",
                 decodeMilliseconds / Double(measuredTokens),
                 Double(measuredTokens) * 1_000 / decodeMilliseconds
+            ))
+            print(String(
+                format: "Recurrent breakdown/token: shared %.3f ms, expert reads %.3f ms, expert compute %.3f ms, output head %.3f ms",
+                decodeMetrics.sharedMilliseconds / Double(measuredTokens),
+                decodeMetrics.expertReadMilliseconds / Double(measuredTokens),
+                decodeMetrics.expertComputeMilliseconds / Double(measuredTokens),
+                decodeMetrics.outputHeadMilliseconds / Double(measuredTokens)
+            ))
+            print(String(
+                format: "Recurrent expert cache: %d hits, %d misses, %.3f GiB read",
+                decodeMetrics.expertCacheHits,
+                decodeMetrics.expertCacheMisses,
+                Double(decodeMetrics.expertBytesRead) / 1_073_741_824
             ))
         }
     }
@@ -196,6 +241,7 @@ struct GPTOSSTextProbe {
 
 private enum ProbeError: Error {
     case usage
+    case invalidShaderPath(String)
     case noMetal
     case invalidPromptTarget(Int)
 }

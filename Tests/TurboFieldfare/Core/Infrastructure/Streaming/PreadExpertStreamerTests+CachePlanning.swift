@@ -148,4 +148,26 @@ extension PreadExpertStreamerTests {
     #expect(plan == nil)
   }
 
+  @Test func resetCacheHistoryRetainsSlotsButForgetsPromptFrequency() throws {
+    let url = try Self.writeSyntheticLayer()
+    defer { try? FileManager.default.removeItem(at: url) }
+    let device = try MetalContext().device
+    let streamer = try PreadExpertStreamer(
+      layout: Self.makeLayout(path: url.path),
+      device: device,
+      slotCount: 4,
+      cachePolicy: .lfu)
+
+    _ = try streamer.loadExpertsCached(experts: [0, 1, 2, 3])
+    for _ in 0..<5 {
+      _ = streamer.planExpertsCached(experts: [0])
+    }
+    streamer.resetCacheHistory()
+
+    let retained = streamer.planExpertsCached(experts: [1, 2, 3])
+    #expect(retained.hits == 3)
+    let replacement = streamer.planExpertsCached(experts: [4])
+    #expect(replacement.assignedSlots == [0])
+  }
+
 }

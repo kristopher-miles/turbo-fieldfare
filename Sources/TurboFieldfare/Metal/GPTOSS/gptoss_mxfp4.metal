@@ -213,6 +213,111 @@ kernel void gptoss_decode_attention(
     }
 }
 
+kernel void gptoss_rope_store_kv_fp16(
+    device float2* qkv [[buffer(0)]],
+    device half2* kv [[buffer(1)]],
+    constant uint& position [[buffer(2)]],
+    constant uint& maxTokens [[buffer(3)]],
+    uint index [[thread_position_in_grid]]
+) {
+    constexpr uint pairsPerHead = 32;
+    constexpr uint queryHeads = 64;
+    constexpr uint keyValueHeads = 8;
+    if (index >= (queryHeads + keyValueHeads) * pairsPerHead) {
+        return;
+    }
+
+    const uint head = index / pairsPerHead;
+    const uint pair = index % pairsPerHead;
+    const float dimension = static_cast<float>(pair);
+    const float baseFrequency = metal::precise::exp(
+        dimension * (-metal::precise::log(150000.0f) / 32.0f)
+    );
+    const float alpha = metal::saturate(metal::fma(
+        dimension, 0.1074663f, -0.8697008f
+    ));
+    const float frequency = metal::mix(baseFrequency, baseFrequency * 0.03125f, alpha);
+    float cosine;
+    const float sine = metal::precise::sincos(
+        static_cast<float>(position) * frequency, cosine
+    ) * 1.3465736f;
+    cosine *= 1.3465736f;
+
+    const float2 input = qkv[index];
+    const float2 rotated = {
+        input.x * cosine - input.y * sine,
+        input.x * sine + input.y * cosine,
+    };
+    qkv[index] = rotated;
+
+    if (head >= queryHeads) {
+        const uint kvHead = head - queryHeads;
+        const uint cacheOffset = (kvHead * maxTokens + position) * 64 + pair;
+        kv[cacheOffset] = static_cast<half2>(rotated);
+        kv[cacheOffset + pairsPerHead] = static_cast<half2>(qkv[
+            (queryHeads + keyValueHeads + kvHead) * pairsPerHead + pair
+        ]);
+    }
+}
+
+kernel void gptoss_decode_attention_fp16(
+    const device float2* qkv [[buffer(0)]],
+    const device half2* kv [[buffer(1)]],
+    const device bfloat* sinks [[buffer(2)]],
+    device float2* output [[buffer(3)]],
+    constant uint& position [[buffer(4)]],
+    constant uint& maxTokens [[buffer(5)]],
+    constant uint& window [[buffer(6)]],
+    uint kvHead [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint queriesPerKVHead = 8;
+    constexpr uint pairsPerHead = 32;
+    if (kvHead >= 8 || lane >= pairsPerHead) {
+        return;
+    }
+
+    float2 query[queriesPerKVHead];
+    float2 sum[queriesPerKVHead];
+    float maximum[queriesPerKVHead];
+    float denominator[queriesPerKVHead];
+    for (uint queryIndex = 0; queryIndex < queriesPerKVHead; ++queryIndex) {
+        const uint head = kvHead * queriesPerKVHead + queryIndex;
+        query[queryIndex] = qkv[head * pairsPerHead + lane];
+        sum[queryIndex] = 0.0f;
+        maximum[queryIndex] = static_cast<float>(sinks[head]);
+        denominator[queryIndex] = 1.0f;
+    }
+
+    const uint end = position + 1;
+    const uint start = end > window ? end - window : 0;
+    for (uint token = start; token < end; ++token) {
+        const uint cacheOffset = (kvHead * maxTokens + token) * 64;
+        const float2 key = static_cast<float2>(kv[cacheOffset + lane]);
+        const float2 value = static_cast<float2>(kv[cacheOffset + pairsPerHead + lane]);
+        for (uint queryIndex = 0; queryIndex < queriesPerKVHead; ++queryIndex) {
+            const float score = metal::simd_sum(metal::dot(query[queryIndex], key));
+            const float nextMaximum = metal::max(maximum[queryIndex], score);
+            const float oldScale = metal::precise::exp(
+                maximum[queryIndex] - nextMaximum
+            );
+            const float tokenScale = metal::precise::exp(score - nextMaximum);
+            denominator[queryIndex] = metal::fma(
+                denominator[queryIndex], oldScale, tokenScale
+            );
+            sum[queryIndex] = metal::fma(
+                value, tokenScale, sum[queryIndex] * oldScale
+            );
+            maximum[queryIndex] = nextMaximum;
+        }
+    }
+
+    for (uint queryIndex = 0; queryIndex < queriesPerKVHead; ++queryIndex) {
+        const uint head = kvHead * queriesPerKVHead + queryIndex;
+        output[head * pairsPerHead + lane] = sum[queryIndex] / denominator[queryIndex];
+    }
+}
+
 kernel void gptoss_add_vectors(
     const device float* left [[buffer(0)]],
     const device float* right [[buffer(1)]],
