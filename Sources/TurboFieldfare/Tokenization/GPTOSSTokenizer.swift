@@ -111,10 +111,14 @@ public struct GPTOSSTokenizer: Sendable {
     }
 
     public func harmonyPrompt(system: String, user: String) throws -> [Int] {
+        try harmonyPrompt(system: system, userTokens: encode(user))
+    }
+
+    public func harmonyPrompt(system: String, userTokens: [Int]) throws -> [Int] {
         [Self.startID] + (try encode("system")) + [Self.messageID]
             + (try encode(system)) + [Self.endID, Self.startID]
             + (try encode("user")) + [Self.messageID]
-            + (try encode(user)) + [Self.endID, Self.startID]
+            + userTokens + [Self.endID, Self.startID]
             + (try encode("assistant")) + [Self.channelID]
     }
 

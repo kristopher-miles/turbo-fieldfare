@@ -558,11 +558,104 @@ token/s while the tested process footprint stays well below the 16 GB target.
 Sequential prefill remains the largest usability weakness; longer and colder
 runs are needed before treating this as sustained production throughput.
 
+### G120-015 — Head suppression and expert-cache sizing
+
+**Status:** pass; adopted one-head prefill and 12 slots/layer for this host.
+
+Applied two model-independent TurboFieldfare runtime principles to the
+GPT-OSS path: keep scratch buffers persistent, and do not evaluate the output
+head for prompt tokens whose logits are discarded. The text probe now advances
+KV state without the 200,014-row output head for all but the final prompt
+token. A legacy A/B switch (`GPTOSS_PREFILL_ALL_HEADS=1`) keeps the comparison
+reproducible. The generated IDs and Harmony text were identical in every run.
+
+With four expert slots per layer and a warm filesystem cache, the same binary
+measured:
+
+| Output heads | Prefill | Rate | Head time |
+| ---: | ---: | ---: | ---: |
+| 72 | 16,156.278 ms | 4.456 token/s | 318.119 ms |
+| 1 | 15,918.288 ms | 4.523 token/s | 4.152 ms |
+
+Added exact cache hit, miss, and logical-read counters around the existing
+bounded `pread` cache, then swept the slot count. The prompt makes 10,368
+expert selections (72 tokens x 36 layers x top-4):
+
+| Slots/layer | Hits | Misses | Logical reads | Prefill samples | Peak footprint |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 2,755 | 7,613 | 93.849 GiB | 15,918 ms | 2.16 GB |
+| 8 | 4,432 | 5,936 | 73.176 GiB | 15,246 / 14,720 ms | 4.07 GB |
+| 12 | 5,345 | 5,023 | 61.921 GiB | 14,697 / 14,579 ms | 5.98 GB |
+| 16 | 5,935 | 4,433 | 54.648 GiB | 16,904 ms | 7.89 GB |
+| 24 | 6,781 | 3,587 | 44.219 GiB | 17,032 ms | 11.71 GB |
+| 48 | 7,892 | 2,476 | 30.523 GiB | 20,458 ms | 23.16 GB |
+
+Sixteen slots reduced reads but lost performance to memory pressure: the run
+recorded 727,970 page reclaims and expert compute rose to 4,446 ms, versus
+3,192 ms at 12 slots. Twelve slots gave the best measured prefill on this
+36 GB M3 Max and remains below the 16 GiB runtime target. The probe uses it by
+default while `GPTOSS_EXPERT_SLOTS` remains the calibration knob; the reusable
+model loader keeps its conservative four-slot default.
+
+The 48-slot run is the approximate 24 GB budget experiment: its expert-cache
+capacity is 21.3 GiB and measured peak footprint was 23.16 GB. It reached only
+3.519 prefill token/s and 3.568 recurrent token/s while recording 1,892,906
+page reclaims. More cache therefore does not improve this host once unified-
+memory pressure displaces the working set; the 12-slot result remains faster
+than both the 24-slot and approximately 24 GB configurations.
+
+Protocol notes: these were same-prompt, greedy, single-process-per-sample runs
+with a warm filesystem cache, not cold-media or page-cache-pressure results.
+The slot sweep is a host-specific tuning result, not a universal default.
+
+### G120-016 — 1,024-token cache sweep
+
+**Status:** pass; 24 slots won prefill, while 16 slots won recurrent decode.
+
+Extended the probe with an exact-token-count benchmark prompt and progress
+reporting. The deterministic 1,024-token Harmony prompt contains natural prose
+about local MoE runtime design; only its final prompt token evaluates the
+output head. KV capacity grows to cover the prompt plus 32 generated tokens.
+Every cache tier consumed the same token IDs and generated the same response:
+
+```text
+analysis<|message|>User wants one word reply: Hi. So answer "Hi".<|end|>
+<|start|>assistant<|channel|>final<|message|>Hi<|return|>
+```
+
+The prompt makes 147,456 expert selections (1,024 tokens x 36 layers x top-4):
+
+| Slots/layer | Prefill | Rate | Misses | Logical reads | Recurrent decode | Peak footprint |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 160,966 ms | 6.362 token/s | 116,166 | 1,432.029 GiB | 186.718 ms/token | 2.26 GB |
+| 8 | 155,655 ms | 6.579 token/s | 84,122 | 1,037.008 GiB | 185.976 ms/token | 4.17 GB |
+| 12 | 147,388 ms | 6.948 token/s | 65,586 | 808.507 GiB | 185.340 ms/token | 6.08 GB |
+| 16 | 139,946 ms | 7.317 token/s | 52,820 | 651.135 GiB | **184.358 ms/token** | 7.99 GB |
+| 24 | **124,260 ms** | **8.241 token/s** | 36,169 | 445.871 GiB | 202.231 ms/token | 11.81 GB |
+| 48 | 179,382 ms | 5.708 token/s | **13,775** | **169.810 GiB** | 306.940 ms/token | 23.25 GB |
+
+The longer prompt reverses the 72-token result: 24 slots amortize their memory
+cost and improve prefill by 22.8% versus four slots. Sixteen slots remain the
+decode-latency point. For a 1,024-token prompt, 24 slots retains an end-to-end
+advantage until roughly 878 generated tokens; beyond that, 16 slots' lower
+recurrent latency repays its slower prefill.
+
+The approximate 24 GB tier is again counterproductive. Its 90.7% hit rate
+cannot offset 4,118,406 page reclaims, and expert compute expands to 103,023 ms
+from 36,430 ms at 24 slots. This confirms that minimum reads and maximum
+throughput are different objectives on unified memory.
+
+Protocol notes: each tier ran in a fresh process, serially from 4 through 48
+slots, against a warm filesystem cache. The natural-language benchmark repeats
+a fixed paragraph with numbered sections, so it is deterministic but may have
+more route locality than unrelated prose. Results are one sample per tier and
+do not model page-cache pressure from other applications.
+
 ## Next gate
 
 1. Add a repeatable longer-run benchmark with expert-cache and physical-read
    counters under page-cache pressure.
-2. Batch or group prompt prefill instead of issuing one full decode per input
-   token.
+2. Batch or group prompt prefill, using expert grouping rather than issuing one
+   full decode per input token.
 3. Promote the research probe into a small CLI only after those measurements
    justify the runtime path.

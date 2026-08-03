@@ -22,6 +22,13 @@ public enum GPTOSSMetalModelFileError: Error, CustomStringConvertible {
     }
 }
 
+public struct GPTOSSExpertLoad {
+    public let buffers: [(buffer: MTLBuffer, offset: UInt64, size: UInt64)]
+    public let cacheHits: Int
+    public let cacheMisses: Int
+    public let bytesRead: UInt64
+}
+
 /// Low-memory view of OpenAI's official GPT-OSS-120B Metal file. Shared BF16
 /// weights are mapped once; routed experts enter per-layer pread cache slots.
 public final class GPTOSSMetalModelFile: @unchecked Sendable {
@@ -90,9 +97,23 @@ public final class GPTOSSMetalModelFile: @unchecked Sendable {
 
     public func loadExperts(layer: Int, expertIDs: [Int]) throws
         -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
+        try loadExpertsWithMetrics(layer: layer, expertIDs: expertIDs).buffers
+    }
+
+    public func loadExpertsWithMetrics(
+        layer: Int,
+        expertIDs: [Int]
+    ) throws -> GPTOSSExpertLoad {
         precondition((0..<GPTOSS120BLayout.numLayers).contains(layer))
         precondition(expertIDs.count == GPTOSS120BLayout.topKExperts)
-        return try expertStreamers[layer].loadExpertsCached(experts: expertIDs)
+        let streamer = expertStreamers[layer]
+        let plan = streamer.planExpertsCached(experts: expertIDs)
+        return try GPTOSSExpertLoad(
+            buffers: streamer.executeExpertCachePlan(plan),
+            cacheHits: plan.hits,
+            cacheMisses: plan.misses.count,
+            bytesRead: UInt64(plan.misses.count) * streamer.layout.expertStride
+        )
     }
 
     private static func validateHeader(descriptor: Int32) throws {

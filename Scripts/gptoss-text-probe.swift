@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 
@@ -20,7 +21,14 @@ struct GPTOSSTextProbe {
 
         # Valid channels: analysis, final. Channel must be included for every message.
         """
-        let prompt = try tokenizer.harmonyPrompt(system: system, user: user)
+        let targetPromptTokens = ProcessInfo.processInfo.environment["GPTOSS_PROMPT_TOKENS"]
+            .flatMap(Int.init)
+        let prompt = try makePrompt(
+            tokenizer: tokenizer,
+            system: system,
+            user: user,
+            targetTokens: targetPromptTokens
+        )
         print("Harmony prompt tokens: \(prompt.count)")
         print("Harmony prompt: \(try tokenizer.decode(prompt, includeSpecialTokens: true))")
 
@@ -29,27 +37,54 @@ struct GPTOSSTextProbe {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         let library = try device.makeLibrary(source: shader, options: options)
-        let model = try GPTOSSMetalModelFile(path: modelPath, device: device)
+        let expertSlots = ProcessInfo.processInfo.environment["GPTOSS_EXPERT_SLOTS"]
+            .flatMap(Int.init) ?? 12
+        let model = try GPTOSSMetalModelFile(
+            path: modelPath,
+            device: device,
+            slotsPerLayer: expertSlots
+        )
+        print("Expert cache slots/layer: \(expertSlots)")
         let backend = try GPTOSSDecodeTokenZeroBackend(
             device: device,
             queue: queue,
             library: library,
-            maxKVTokens: 512
+            maxKVTokens: max(512, prompt.count + 32)
         )
 
         backend.reset()
         var firstOutput = 0
-        var prefillMilliseconds = 0.0
-        for token in prompt {
-            let result = try backend.greedyNextToken(inputToken: token, model: model)
+        var prefillMetrics = GPTOSSDecodeTokenZeroMetrics()
+        let evaluateEveryPromptHead = ProcessInfo.processInfo.environment[
+            "GPTOSS_PREFILL_ALL_HEADS"
+        ] == "1"
+        if evaluateEveryPromptHead {
+            for (index, token) in prompt.enumerated() {
+                let result = try backend.greedyNextToken(inputToken: token, model: model)
+                firstOutput = result.token
+                accumulate(result.metrics, into: &prefillMetrics)
+                printProgress(index + 1, total: prompt.count, metrics: prefillMetrics)
+            }
+        } else {
+            for (index, token) in prompt.dropLast().enumerated() {
+                accumulate(
+                    try backend.consumeNextToken(inputToken: token, model: model),
+                    into: &prefillMetrics
+                )
+                printProgress(index + 1, total: prompt.count, metrics: prefillMetrics)
+            }
+            let result = try backend.greedyNextToken(inputToken: prompt.last!, model: model)
             firstOutput = result.token
-            prefillMilliseconds += totalMilliseconds(result.metrics)
+            accumulate(result.metrics, into: &prefillMetrics)
         }
+        let prefillMilliseconds = totalMilliseconds(prefillMetrics)
+        print("Prefill output heads: \(evaluateEveryPromptHead ? prompt.count : 1)")
         print(String(
             format: "Sequential prefill: %.3f ms (%.3f token/s)",
             prefillMilliseconds,
             Double(prompt.count) * 1_000 / prefillMilliseconds
         ))
+        printBreakdown(prefillMetrics)
 
         var generated = [firstOutput]
         var decodeMilliseconds = 0.0
@@ -79,9 +114,88 @@ struct GPTOSSTextProbe {
         metrics.sharedMilliseconds + metrics.expertReadMilliseconds
             + metrics.expertComputeMilliseconds + metrics.outputHeadMilliseconds
     }
+
+    private static func makePrompt(
+        tokenizer: GPTOSSTokenizer,
+        system: String,
+        user: String,
+        targetTokens: Int?
+    ) throws -> [Int] {
+        guard let targetTokens else {
+            return try tokenizer.harmonyPrompt(system: system, user: user)
+        }
+        let framing = try tokenizer.harmonyPrompt(system: system, userTokens: [])
+        guard targetTokens >= framing.count else {
+            throw ProbeError.invalidPromptTarget(targetTokens)
+        }
+        let needed = targetTokens - framing.count
+        let paragraph = """
+        Analyze the design of a local mixture-of-experts inference runtime on Apple silicon. Compare bounded expert caching, direct storage reads, Metal compute scheduling, prompt processing, and memory pressure. Explain which measurements would distinguish useful caching from page-cache artifacts, and identify the smallest optimization that preserves numerical behavior. Include concrete observations about latency, throughput, cache misses, bytes read, and peak memory, then summarize the tradeoffs for an engineer choosing a deployment configuration.
+        """
+        var text = user
+        var tokens = try tokenizer.encode(text)
+        var section = 1
+        while tokens.count < needed {
+            text += "\n\nSection \(section). \(paragraph)"
+            tokens = try tokenizer.encode(text)
+            section += 1
+        }
+        let prompt = try tokenizer.harmonyPrompt(
+            system: system,
+            userTokens: Array(tokens.prefix(needed))
+        )
+        precondition(prompt.count == targetTokens)
+        return prompt
+    }
+
+    private static func accumulate(
+        _ metrics: GPTOSSDecodeTokenZeroMetrics,
+        into total: inout GPTOSSDecodeTokenZeroMetrics
+    ) {
+        total.sharedMilliseconds += metrics.sharedMilliseconds
+        total.expertReadMilliseconds += metrics.expertReadMilliseconds
+        total.expertComputeMilliseconds += metrics.expertComputeMilliseconds
+        total.outputHeadMilliseconds += metrics.outputHeadMilliseconds
+        total.expertCacheHits += metrics.expertCacheHits
+        total.expertCacheMisses += metrics.expertCacheMisses
+        total.expertBytesRead &+= metrics.expertBytesRead
+    }
+
+    private static func printBreakdown(_ metrics: GPTOSSDecodeTokenZeroMetrics) {
+        print(String(
+            format: "Prefill breakdown: shared %.3f ms, expert reads %.3f ms, expert compute %.3f ms, output head %.3f ms",
+            metrics.sharedMilliseconds,
+            metrics.expertReadMilliseconds,
+            metrics.expertComputeMilliseconds,
+            metrics.outputHeadMilliseconds
+        ))
+        print(String(
+            format: "Prefill expert cache: %d hits, %d misses, %.3f GiB read",
+            metrics.expertCacheHits,
+            metrics.expertCacheMisses,
+            Double(metrics.expertBytesRead) / 1_073_741_824
+        ))
+    }
+
+    private static func printProgress(
+        _ completed: Int,
+        total: Int,
+        metrics: GPTOSSDecodeTokenZeroMetrics
+    ) {
+        guard completed.isMultiple(of: 128), completed < total else { return }
+        print(String(
+            format: "Prefill progress: %d/%d tokens, %.3f token/s, %d misses",
+            completed,
+            total,
+            Double(completed) * 1_000 / totalMilliseconds(metrics),
+            metrics.expertCacheMisses
+        ))
+        fflush(stdout)
+    }
 }
 
 private enum ProbeError: Error {
     case usage
     case noMetal
+    case invalidPromptTarget(Int)
 }

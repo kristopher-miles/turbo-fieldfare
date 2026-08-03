@@ -6,6 +6,9 @@ public struct GPTOSSDecodeTokenZeroMetrics: Sendable {
     public var expertReadMilliseconds: Double = 0
     public var expertComputeMilliseconds: Double = 0
     public var outputHeadMilliseconds: Double = 0
+    public var expertCacheHits: Int = 0
+    public var expertCacheMisses: Int = 0
+    public var expertBytesRead: UInt64 = 0
 }
 
 /// Decode-only GPT-OSS research backend with a bounded float32 KV cache.
@@ -32,6 +35,10 @@ public final class GPTOSSDecodeTokenZeroBackend {
     private let expertOutput: MTLBuffer
     private let mixture: MTLBuffer
     private let layerOutput: MTLBuffer
+    private let tokenInput: MTLBuffer
+    private let finalNormalized: MTLBuffer
+    private let logits: MTLBuffer
+    private let outputBias: MTLBuffer
     private let kvCache: MTLBuffer
     private let maxKVTokens: Int
     private let kvFloatsPerLayer: Int
@@ -86,6 +93,16 @@ public final class GPTOSSDecodeTokenZeroBackend {
         expertOutput = try floats(GPTOSS120BLayout.hiddenSize)
         mixture = try floats(GPTOSS120BLayout.hiddenSize)
         layerOutput = try floats(GPTOSS120BLayout.hiddenSize)
+        tokenInput = try floats(GPTOSS120BLayout.hiddenSize)
+        finalNormalized = try floats(GPTOSS120BLayout.hiddenSize)
+        logits = try floats(GPTOSS120BLayout.metalVocabularySize)
+        guard let outputBias = device.makeBuffer(
+            length: GPTOSS120BLayout.metalVocabularySize * MemoryLayout<UInt16>.stride
+        ) else {
+            throw GPTOSSDecodeTokenZeroError.bufferAllocation
+        }
+        memset(outputBias.contents(), 0, outputBias.length)
+        self.outputBias = outputBias
         guard let kvCache = device.makeBuffer(
             length: GPTOSS120BLayout.numLayers * floatsPerLayer
                 * MemoryLayout<Float>.stride,
@@ -117,17 +134,38 @@ public final class GPTOSSDecodeTokenZeroBackend {
         guard input.count == GPTOSS120BLayout.hiddenSize else {
             throw GPTOSSDecodeTokenZeroError.invalidInput(input.count)
         }
+        _ = input.withUnsafeBytes { bytes in
+            memcpy(tokenInput.contents(), bytes.baseAddress!, bytes.count)
+        }
+        let decoded = try decodeNext(input: tokenInput, model: model)
+        let pointer = decoded.output.contents().bindMemory(
+            to: Float.self,
+            capacity: GPTOSS120BLayout.hiddenSize
+        )
+        return (
+            Array(UnsafeBufferPointer(start: pointer, count: GPTOSS120BLayout.hiddenSize)),
+            decoded.metrics
+        )
+    }
+
+    /// Advances the recurrent state without evaluating the output head.
+    public func consumeNextToken(
+        inputToken: Int,
+        model: GPTOSSMetalModelFile
+    ) throws -> GPTOSSDecodeTokenZeroMetrics {
+        try loadEmbedding(inputToken, model: model)
+        return try decodeNext(input: tokenInput, model: model).metrics
+    }
+
+    private func decodeNext(
+        input: MTLBuffer,
+        model: GPTOSSMetalModelFile
+    ) throws -> (output: MTLBuffer, metrics: GPTOSSDecodeTokenZeroMetrics) {
         guard nextPosition < maxKVTokens else {
             throw GPTOSSDecodeTokenZeroError.kvCacheFull(maxKVTokens)
         }
         let position = nextPosition
-        guard let initial = device.makeBuffer(
-            bytes: input,
-            length: input.count * MemoryLayout<Float>.stride
-        ) else {
-            throw GPTOSSDecodeTokenZeroError.bufferAllocation
-        }
-        var current = initial
+        var current = input
         var metrics = GPTOSSDecodeTokenZeroMetrics()
         for layer in 0..<GPTOSS120BLayout.numLayers {
             let sharedStart = DispatchTime.now().uptimeNanoseconds
@@ -141,23 +179,22 @@ public final class GPTOSSDecodeTokenZeroBackend {
 
             let route = routedExperts()
             let readStart = DispatchTime.now().uptimeNanoseconds
-            let experts = try model.loadExperts(layer: layer, expertIDs: route.ids)
+            let expertLoad = try model.loadExpertsWithMetrics(
+                layer: layer,
+                expertIDs: route.ids
+            )
             metrics.expertReadMilliseconds += milliseconds(since: readStart)
+            metrics.expertCacheHits += expertLoad.cacheHits
+            metrics.expertCacheMisses += expertLoad.cacheMisses
+            metrics.expertBytesRead &+= expertLoad.bytesRead
 
             let computeStart = DispatchTime.now().uptimeNanoseconds
-            try encodeExperts(experts: experts, weights: route.weights)
+            try encodeExperts(experts: expertLoad.buffers, weights: route.weights)
             metrics.expertComputeMilliseconds += milliseconds(since: computeStart)
             current = layerOutput
         }
-        let pointer = current.contents().bindMemory(
-            to: Float.self,
-            capacity: GPTOSS120BLayout.hiddenSize
-        )
         nextPosition += 1
-        return (
-            Array(UnsafeBufferPointer(start: pointer, count: GPTOSS120BLayout.hiddenSize)),
-            metrics
-        )
+        return (current, metrics)
     }
 
     public func greedyToken(
@@ -175,46 +212,26 @@ public final class GPTOSSDecodeTokenZeroBackend {
         guard (0..<GPTOSS120BLayout.metalVocabularySize).contains(inputToken) else {
             throw GPTOSSDecodeTokenZeroError.invalidToken(inputToken)
         }
-        let embeddingOffset = inputToken * GPTOSS120BLayout.hiddenSize
-        let embedding = model.commonWeights.contents().bindMemory(
-            to: UInt16.self,
-            capacity: GPTOSS120BLayout.metalEmbeddingBytes / MemoryLayout<UInt16>.stride
-        )
-        let input = (0..<GPTOSS120BLayout.hiddenSize).map {
-            Quantization.bf16ToFloat(embedding[embeddingOffset + $0])
-        }
-        var decoded = try decodeNext(input: input, model: model)
-        guard let hidden = device.makeBuffer(
-            bytes: decoded.output,
-            length: decoded.output.count * MemoryLayout<Float>.stride
-        ), let normalized = device.makeBuffer(
-            length: GPTOSS120BLayout.hiddenSize * MemoryLayout<Float>.stride
-        ), let logits = device.makeBuffer(
-            length: GPTOSS120BLayout.metalVocabularySize * MemoryLayout<Float>.stride
-        ) else {
-            throw GPTOSSDecodeTokenZeroError.bufferAllocation
-        }
-        let zeroBias = Data(count: GPTOSS120BLayout.metalVocabularySize * MemoryLayout<UInt16>.stride)
-        guard let bias = zeroBias.withUnsafeBytes({
-            device.makeBuffer(bytes: $0.baseAddress!, length: zeroBias.count)
-        }), let commandBuffer = queue.makeCommandBuffer(),
+        try loadEmbedding(inputToken, model: model)
+        var decoded = try decodeNext(input: tokenInput, model: model)
+        guard let commandBuffer = queue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
             throw GPTOSSDecodeTokenZeroError.commandEncoding
         }
         let start = DispatchTime.now().uptimeNanoseconds
         encodeRMSNorm(
             encoder: encoder,
-            input: hidden,
+            input: decoded.output,
             gain: model.commonWeights,
             gainOffset: GPTOSS120BLayout.metalFinalNormOffset,
-            output: normalized
+            output: finalNormalized
         )
         encodeMatVec(
             encoder: encoder,
-            input: normalized,
+            input: finalNormalized,
             weights: model.commonWeights,
             weightOffset: GPTOSS120BLayout.metalOutputHeadOffset,
-            bias: bias,
+            bias: outputBias,
             biasOffset: 0,
             output: logits,
             rows: GPTOSS120BLayout.metalVocabularySize,
@@ -234,6 +251,24 @@ public final class GPTOSSDecodeTokenZeroBackend {
             values[$0] == values[$1] ? $0 > $1 : values[$0] < values[$1]
         }!
         return (token, decoded.metrics)
+    }
+
+    private func loadEmbedding(_ inputToken: Int, model: GPTOSSMetalModelFile) throws {
+        guard (0..<GPTOSS120BLayout.metalVocabularySize).contains(inputToken) else {
+            throw GPTOSSDecodeTokenZeroError.invalidToken(inputToken)
+        }
+        let embeddingOffset = inputToken * GPTOSS120BLayout.hiddenSize
+        let embedding = model.commonWeights.contents().bindMemory(
+            to: UInt16.self,
+            capacity: GPTOSS120BLayout.metalEmbeddingBytes / MemoryLayout<UInt16>.stride
+        )
+        let input = tokenInput.contents().bindMemory(
+            to: Float.self,
+            capacity: GPTOSS120BLayout.hiddenSize
+        )
+        for index in 0..<GPTOSS120BLayout.hiddenSize {
+            input[index] = Quantization.bf16ToFloat(embedding[embeddingOffset + index])
+        }
     }
 
     private func encodeShared(
