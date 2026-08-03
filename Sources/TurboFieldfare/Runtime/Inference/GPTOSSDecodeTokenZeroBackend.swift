@@ -8,14 +8,13 @@ public struct GPTOSSDecodeTokenZeroMetrics: Sendable {
     public var outputHeadMilliseconds: Double = 0
 }
 
-/// Decode-only GPT-OSS research backend for the first token in a sequence.
-/// Token-zero attention needs no KV cache, which keeps this stage focused on
-/// the 36-layer shared/expert execution and storage schedule.
+/// Decode-only GPT-OSS research backend with a bounded float32 KV cache.
 public final class GPTOSSDecodeTokenZeroBackend {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let rmsnorm: MTLComputePipelineState
     private let matvec: MTLComputePipelineState
+    private let rope: MTLComputePipelineState
     private let attention: MTLComputePipelineState
     private let add: MTLComputePipelineState
     private let swiglu: MTLComputePipelineState
@@ -33,10 +32,26 @@ public final class GPTOSSDecodeTokenZeroBackend {
     private let expertOutput: MTLBuffer
     private let mixture: MTLBuffer
     private let layerOutput: MTLBuffer
+    private let kvCache: MTLBuffer
+    private let maxKVTokens: Int
+    private let kvFloatsPerLayer: Int
+    private var nextPosition = 0
 
-    public init(device: MTLDevice, queue: MTLCommandQueue, library: MTLLibrary) throws {
+    public init(
+        device: MTLDevice,
+        queue: MTLCommandQueue,
+        library: MTLLibrary,
+        maxKVTokens: Int = 4_096
+    ) throws {
+        guard (1...GPTOSS120BLayout.maxContextLength).contains(maxKVTokens) else {
+            throw GPTOSSDecodeTokenZeroError.invalidMaxKVTokens(maxKVTokens)
+        }
         self.device = device
         self.queue = queue
+        self.maxKVTokens = maxKVTokens
+        let floatsPerLayer = GPTOSS120BLayout.numKVHeads * maxKVTokens * 2
+            * GPTOSS120BLayout.headDimension
+        kvFloatsPerLayer = floatsPerLayer
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw GPTOSSDecodeTokenZeroError.missingKernel(name)
@@ -45,7 +60,8 @@ public final class GPTOSSDecodeTokenZeroBackend {
         }
         rmsnorm = try pipeline("gptoss_bf16_rmsnorm")
         matvec = try pipeline("gptoss_bf16_matvec")
-        attention = try pipeline("gptoss_decode_attention_token_zero")
+        rope = try pipeline("gptoss_rope_store_kv")
+        attention = try pipeline("gptoss_decode_attention")
         add = try pipeline("gptoss_add_vectors")
         swiglu = try pipeline("gptoss_mxfp4_swiglu")
         down = try pipeline("gptoss_mxfp4_down")
@@ -70,15 +86,41 @@ public final class GPTOSSDecodeTokenZeroBackend {
         expertOutput = try floats(GPTOSS120BLayout.hiddenSize)
         mixture = try floats(GPTOSS120BLayout.hiddenSize)
         layerOutput = try floats(GPTOSS120BLayout.hiddenSize)
+        guard let kvCache = device.makeBuffer(
+            length: GPTOSS120BLayout.numLayers * floatsPerLayer
+                * MemoryLayout<Float>.stride,
+            options: .storageModePrivate
+        ) else {
+            throw GPTOSSDecodeTokenZeroError.bufferAllocation
+        }
+        self.kvCache = kvCache
+    }
+
+    public var kvCacheBytes: Int { kvCache.length }
+
+    public func reset() {
+        nextPosition = 0
     }
 
     public func decode(
         input: [Float],
         model: GPTOSSMetalModelFile
     ) throws -> (output: [Float], metrics: GPTOSSDecodeTokenZeroMetrics) {
+        reset()
+        return try decodeNext(input: input, model: model)
+    }
+
+    public func decodeNext(
+        input: [Float],
+        model: GPTOSSMetalModelFile
+    ) throws -> (output: [Float], metrics: GPTOSSDecodeTokenZeroMetrics) {
         guard input.count == GPTOSS120BLayout.hiddenSize else {
             throw GPTOSSDecodeTokenZeroError.invalidInput(input.count)
         }
+        guard nextPosition < maxKVTokens else {
+            throw GPTOSSDecodeTokenZeroError.kvCacheFull(maxKVTokens)
+        }
+        let position = nextPosition
         guard let initial = device.makeBuffer(
             bytes: input,
             length: input.count * MemoryLayout<Float>.stride
@@ -89,7 +131,12 @@ public final class GPTOSSDecodeTokenZeroBackend {
         var metrics = GPTOSSDecodeTokenZeroMetrics()
         for layer in 0..<GPTOSS120BLayout.numLayers {
             let sharedStart = DispatchTime.now().uptimeNanoseconds
-            try encodeShared(input: current, weights: model.commonWeights, layer: layer)
+            try encodeShared(
+                input: current,
+                weights: model.commonWeights,
+                layer: layer,
+                position: position
+            )
             metrics.sharedMilliseconds += milliseconds(since: sharedStart)
 
             let route = routedExperts()
@@ -106,6 +153,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
             to: Float.self,
             capacity: GPTOSS120BLayout.hiddenSize
         )
+        nextPosition += 1
         return (
             Array(UnsafeBufferPointer(start: pointer, count: GPTOSS120BLayout.hiddenSize)),
             metrics
@@ -113,6 +161,14 @@ public final class GPTOSSDecodeTokenZeroBackend {
     }
 
     public func greedyToken(
+        inputToken: Int,
+        model: GPTOSSMetalModelFile
+    ) throws -> (token: Int, metrics: GPTOSSDecodeTokenZeroMetrics) {
+        reset()
+        return try greedyNextToken(inputToken: inputToken, model: model)
+    }
+
+    public func greedyNextToken(
         inputToken: Int,
         model: GPTOSSMetalModelFile
     ) throws -> (token: Int, metrics: GPTOSSDecodeTokenZeroMetrics) {
@@ -127,7 +183,7 @@ public final class GPTOSSDecodeTokenZeroBackend {
         let input = (0..<GPTOSS120BLayout.hiddenSize).map {
             Quantization.bf16ToFloat(embedding[embeddingOffset + $0])
         }
-        var decoded = try decode(input: input, model: model)
+        var decoded = try decodeNext(input: input, model: model)
         guard let hidden = device.makeBuffer(
             bytes: decoded.output,
             length: decoded.output.count * MemoryLayout<Float>.stride
@@ -180,7 +236,12 @@ public final class GPTOSSDecodeTokenZeroBackend {
         return (token, decoded.metrics)
     }
 
-    private func encodeShared(input: MTLBuffer, weights: MTLBuffer, layer: Int) throws {
+    private func encodeShared(
+        input: MTLBuffer,
+        weights: MTLBuffer,
+        layer: Int,
+        position: Int
+    ) throws {
         guard let commandBuffer = queue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
             throw GPTOSSDecodeTokenZeroError.commandEncoding
@@ -204,17 +265,42 @@ public final class GPTOSSDecodeTokenZeroBackend {
             rows: GPTOSS120BLayout.attentionQKVDimension,
             columns: GPTOSS120BLayout.hiddenSize
         )
+        var tokenPosition = UInt32(position)
+        var tokenCapacity = UInt32(maxKVTokens)
+        let kvOffset = layer * kvFloatsPerLayer * MemoryLayout<Float>.stride
+        encoder.setComputePipelineState(rope)
+        encoder.setBuffer(qkv, offset: 0, index: 0)
+        encoder.setBuffer(kvCache, offset: kvOffset, index: 1)
+        encoder.setBytes(&tokenPosition, length: MemoryLayout<UInt32>.stride, index: 2)
+        encoder.setBytes(&tokenCapacity, length: MemoryLayout<UInt32>.stride, index: 3)
+        encoder.dispatchThreads(
+            MTLSize(
+                width: (GPTOSS120BLayout.numAttentionHeads
+                    + GPTOSS120BLayout.numKVHeads) * GPTOSS120BLayout.headDimension / 2,
+                height: 1,
+                depth: 1
+            ),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+
+        var window = UInt32(layer.isMultiple(of: 2)
+            ? GPTOSS120BLayout.slidingWindow
+            : maxKVTokens)
         encoder.setComputePipelineState(attention)
         encoder.setBuffer(qkv, offset: 0, index: 0)
+        encoder.setBuffer(kvCache, offset: kvOffset, index: 1)
         encoder.setBuffer(
             weights,
             offset: base + GPTOSS120BLayout.attentionSinkOffset,
-            index: 1
+            index: 2
         )
-        encoder.setBuffer(attentionOutput, offset: 0, index: 2)
-        encoder.dispatchThreads(
-            MTLSize(width: GPTOSS120BLayout.numAttentionHeads, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        encoder.setBuffer(attentionOutput, offset: 0, index: 3)
+        encoder.setBytes(&tokenPosition, length: MemoryLayout<UInt32>.stride, index: 4)
+        encoder.setBytes(&tokenCapacity, length: MemoryLayout<UInt32>.stride, index: 5)
+        encoder.setBytes(&window, length: MemoryLayout<UInt32>.stride, index: 6)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: GPTOSS120BLayout.numKVHeads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
         )
         encodeMatVec(
             encoder: encoder,
@@ -447,6 +533,8 @@ public final class GPTOSSDecodeTokenZeroBackend {
 public enum GPTOSSDecodeTokenZeroError: Error {
     case invalidInput(Int)
     case invalidToken(Int)
+    case invalidMaxKVTokens(Int)
+    case kvCacheFull(Int)
     case missingKernel(String)
     case bufferAllocation
     case commandEncoding

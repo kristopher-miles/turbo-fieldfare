@@ -46,6 +46,50 @@ struct GPTOSSRealModelProbe {
             routedTotals[routedTotals.count / 2],
             1_000 / routedTotals[routedTotals.count / 2]
         ))
+
+        let sequence = try autoregressive(
+            backend: backend,
+            model: model,
+            initialToken: inputToken,
+            count: 4,
+            report: true
+        )
+        let repeated = try autoregressive(
+            backend: backend,
+            model: model,
+            initialToken: inputToken,
+            count: 4,
+            report: false
+        )
+        guard sequence == repeated else { throw ProbeError.unstableOutput }
+    }
+
+    private static func autoregressive(
+        backend: GPTOSSDecodeTokenZeroBackend,
+        model: GPTOSSMetalModelFile,
+        initialToken: Int,
+        count: Int,
+        report: Bool
+    ) throws -> [Int] {
+        backend.reset()
+        var input = initialToken
+        var output: [Int] = []
+        for position in 0..<count {
+            let result = try backend.greedyNextToken(inputToken: input, model: model)
+            output.append(result.token)
+            if report {
+                print(String(
+                    format: "Autoregressive position %d: %d -> %d in %.3f ms (expert reads %.3f ms)",
+                    position,
+                    input,
+                    result.token,
+                    totalMilliseconds(result.metrics),
+                    result.metrics.expertReadMilliseconds
+                ))
+            }
+            input = result.token
+        }
+        return output
     }
 
     private static func report(label: String, metrics: GPTOSSDecodeTokenZeroMetrics) {

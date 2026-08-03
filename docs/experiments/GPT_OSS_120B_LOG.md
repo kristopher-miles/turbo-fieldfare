@@ -473,10 +473,55 @@ future KV storage, and other system memory. The next meaningful gate is a
 bounded KV-backed decode at positions beyond zero, followed by Harmony and a
 sustained autoregressive benchmark.
 
+### G120-013 — Bounded KV-backed autoregressive decode
+
+**Status:** pass through position 129 numerically and four real model
+transitions end to end.
+
+Added a 4,096-token float32 KV cache with the official head-major interleaved
+K/V layout. Its fixed capacity is 603,979,776 bytes (576 MiB) across 36
+layers. Even layers use the model's 128-token sliding window; odd layers use
+full attention up to the configured cache bound. RoPE uses the exact pinned
+artifact's YaRN parameters, and `reset()` reuses the allocation without
+retaining sequence state.
+
+A standalone synthetic probe filled 130 positions, then compared Metal with
+an independent Swift CPU oracle:
+
+```text
+Position 129 sliding max abs error: 9.68575478e-08
+Position 129 full max abs error: 8.94069672e-08
+Sliding/full max difference: 0.00352403522
+```
+
+The nonzero sliding/full difference proves that the 128-token path excluded
+the oldest two entries rather than accidentally behaving like full attention.
+Position zero on the real artifact remained stable at greedy token 279.
+
+The warm-filesystem real-model autoregressive path then produced the same
+four-token sequence twice after independent cache resets:
+
+```text
+0 -> 279:          107.285 ms (expert reads 51.034 ms)
+279 -> 168394:     274.460 ms (expert reads 200.142 ms)
+168394 -> 29010:   230.253 ms (expert reads 157.015 ms)
+29010 -> 198:      231.737 ms (expert reads 160.217 ms)
+Peak memory footprint: 2671151504 bytes
+```
+
+Positions 1–3 have a median latency of 231.737 ms, or about 4.3 token/s. This
+is now genuine recurrent KV-backed model execution, but the tiny synthetic
+token chain still benefits from warm filesystem pages and is not a chat
+quality or long-context benchmark.
+
+**Decision:** bounded autoregressive decoding and its initial 16 GB memory
+budget are viable. The next blocker to usable text is tokenizer/Harmony
+framing rather than model execution. After that, benchmark a meaningful
+prompt and enough generated tokens to expose sustained expert-cache behavior.
+
 ## Next gate
 
-1. Add bounded KV storage and validate token positions beyond zero against an
-   independent reference.
-2. Add Harmony tokenization and repeated generation.
+1. Load the artifact's o200k tokenizer and add minimal Harmony prompt framing.
+2. Decode and inspect a deterministic multi-token response as text.
 3. Measure sustained multi-token decode under page-cache pressure and real
    context rather than independent token-zero transitions.
